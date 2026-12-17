@@ -1,0 +1,80 @@
+name: Deploy Worker
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify generated Worker types
+        shell: bash
+        run: |
+          help="$(npx wrangler types --help)"
+          if grep -q -- '--check' <<< "$help"; then
+            npx wrangler types --check
+          else
+            npm run cf-typegen
+            git ls-files --error-unmatch worker-configuration.d.ts
+            git diff --exit-code -- worker-configuration.d.ts
+          fi
+
+      - name: Type check
+        run: npm run type-check
+
+      - name: Lint
+        run: npx oxlint
+
+      - name: Dry-run build
+        run: npx wrangler deploy --dry-run --outdir dist
+
+  deploy:
+    name: Deploy
+    needs: check
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: production-deploy
+      cancel-in-progress: false
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Deploy to Cloudflare
+        run: npx wrangler deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
