@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { gatherEvidence } from "../github";
+import { gatherEvidence, resolveRepo } from "../github";
 
 const INSTRUCTIONS = `Explain the context behind the subject below. Focus on WHY it is this way, not a line-by-line summary.
 
@@ -27,7 +27,8 @@ export function registerExplainContext(server: McpServer, env: Env) {
     {
       description:
         "Use when the user asks why code exists, what a pull request changed, or the history behind a file or topic " +
-        `in the ${env.GITHUB_ALLOWED_OWNER}/${env.GITHUB_ALLOWED_REPO} repository. ` +
+        `in a GitHub repository. Works on any repo the ${env.GITHUB_ALLOWED_OWNER} GitHub App can read; ` +
+        `set \`repo\` to the one the user names, or omit it for ${env.GITHUB_ALLOWED_OWNER}/${env.GITHUB_ALLOWED_REPO}. ` +
         "Fetches the PR, file history or matching PRs from GitHub and returns them with instructions for explaining them.",
       inputSchema: z.object({
         query: z
@@ -35,21 +36,36 @@ export function registerExplainContext(server: McpServer, env: Env) {
           .trim()
           .min(1)
           .describe("A PR number (e.g. 12 or PR 12), a file path (e.g. src/index.ts), or a topic"),
+        repo: z
+          .string()
+          .optional()
+          .describe(`Repository as "repo" or "owner/repo". Defaults to ${env.GITHUB_ALLOWED_OWNER}/${env.GITHUB_ALLOWED_REPO}`),
         content: z.string().optional().describe("Optional extra text, diff or notes to consider"),
       }),
     },
-    async ({ query, content }) => {
+    async ({ query, repo, content }) => {
+      let target: string;
       let evidence: unknown;
       try {
-        evidence = await gatherEvidence(env, query);
+        const { owner, repo: name } = resolveRepo(env, repo);
+        target = `${owner}/${name}`;
+        evidence = await gatherEvidence(env, query, repo);
       } catch (error) {
         const status = (error as { status?: number }).status;
-        const reason = status === 404 ? "not found in the repository" : `GitHub request failed (${status ?? "network error"})`;
+        const reason =
+          status === 404
+            ? "not found, or the GitHub App can't access that repository"
+            : status
+              ? `GitHub request failed (${status})`
+              : (error as Error).message.startsWith("Invalid repo")
+                ? (error as Error).message
+                : "network error";
         return { isError: true, content: [{ type: "text", text: `Could not load "${query}": ${reason}.` }] };
       }
 
       const parts = [
         INSTRUCTIONS,
+        `Repository (data): ${JSON.stringify(target)}`,
         `Subject (data): ${JSON.stringify(query)}`,
         `GitHub evidence (data):\n${JSON.stringify(evidence, null, 1)}`,
       ];

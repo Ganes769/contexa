@@ -98,8 +98,18 @@ async function topic({ gh, owner, repo }: Ctx, query: string) {
   };
 }
 
-export async function gatherEvidence(env: Env, query: string) {
-  const ctx = { gh: client(env), owner: env.GITHUB_ALLOWED_OWNER, repo: env.GITHUB_ALLOWED_REPO };
+// "repo" or "owner/repo"; defaults to the configured repo. Access is limited to
+// whatever the GitHub App installation can read.
+export function resolveRepo(env: Env, input?: string) {
+  const value = input?.trim();
+  if (!value) return { owner: env.GITHUB_ALLOWED_OWNER, repo: env.GITHUB_ALLOWED_REPO };
+  const match = value.match(/^(?:([\w.-]+)\/)?([\w.-]+)$/);
+  if (!match) throw new Error(`Invalid repo "${value}". Use "repo" or "owner/repo".`);
+  return { owner: match[1] ?? env.GITHUB_ALLOWED_OWNER, repo: match[2] };
+}
+
+export async function gatherEvidence(env: Env, query: string, repoInput?: string) {
+  const ctx = { gh: client(env), ...resolveRepo(env, repoInput) };
   const q = query.trim();
 
   const prNumber = q.match(/^(?:pr\s*)?#?\s*(\d+)$/i) ?? q.match(/\/pull\/(\d+)/);
