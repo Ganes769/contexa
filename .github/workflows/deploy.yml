@@ -49,8 +49,8 @@ jobs:
       - name: Lint
         run: npx oxlint
 
-      - name: Dry-run build
-        run: npx wrangler deploy --dry-run --outdir dist
+      - name: Dry-run build and GitHub integration tests
+        run: npm test
 
   deploy:
     name: Deploy

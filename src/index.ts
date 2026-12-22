@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
+import { handleGitHubWebhook } from "./connectors/github/webhook";
 import { registerExplainContext } from "./tools/explainContext";
 
 function createServer(env: Env) {
@@ -24,6 +25,10 @@ function authorized(request: Request, key: string) {
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext) {
+    if (new URL(request.url).pathname === "/webhooks/github") {
+      return handleGitHubWebhook(request, env);
+    }
+
     if (!env.MCP_API_KEY) return new Response("Server is missing MCP_API_KEY", { status: 500 });
     if (!authorized(request, env.MCP_API_KEY)) return new Response("Unauthorized", { status: 401 });
 

@@ -17,7 +17,26 @@
 	"observability": {
 		"enabled": true
 	},
-	"upload_source_maps": true
+	"upload_source_maps": true,
+	"secrets": {
+		"required": [
+			"GITHUB_APP_ID",
+			"GITHUB_INSTALLATION_ID",
+			"GITHUB_ALLOWED_OWNER",
+			"GITHUB_ALLOWED_REPO",
+			"MCP_API_KEY",
+			"GITHUB_PRIVATE_KEY",
+			"GITHUB_WEBHOOK_SECRET"
+		]
+	},
+	"d1_databases": [
+		{
+			"binding": "contexa_db",
+			"database_name": "contexa-db",
+			"database_id": "5fa18069-7a1f-4bb0-8665-67c3992ffac9",
+			"remote": true
+		}
+	]
 	/**
 	 * Smart Placement
 	 * https://developers.cloudflare.com/workers/configuration/smart-placement/#smart-placement

@@ -9,7 +9,8 @@
     "lint:fix": "oxlint --fix",
     "start": "wrangler dev",
     "cf-typegen": "wrangler types",
-    "type-check": "tsc --noEmit"
+    "type-check": "tsc --noEmit",
+    "test": "wrangler deploy --dry-run --outdir .wrangler/test-worker && node --test test/*.test.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.1",
@@ -22,6 +23,7 @@
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261217.1",
     "@types/node": "^26.6.12",
+    "miniflare": "5.20261210.1",
     "oxfmt": "^0.56.0",
     "oxlint": "^1.71.0",
     "typescript": "6.0.3",
