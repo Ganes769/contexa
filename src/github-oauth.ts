@@ -45,9 +45,15 @@ async function finishLogin(request: Request, env: Env, callback: URL) {
 	const query = new URL(request.url).searchParams;
 	const [state, verifier] = (cookie(request, loginCookie) ?? "").split(".");
 	const clear = { "Set-Cookie": setCookie(loginCookie, "", 0, secure) };
-	if (!state || !verifier || state !== query.get("state") || !query.get("code")) {
-		return reply({ error: "Sign-in was cancelled or expired. Start again." }, 400, clear);
+	const githubError = query.get("error");
+	if (githubError) {
+		const detail = (query.get("error_description") ?? githubError).slice(0, 200);
+		return reply({ error: "GitHub refused sign-in: " + detail, code: githubError.slice(0, 64) }, 400, clear);
 	}
+	if (!state || !verifier)
+		return reply({ error: "Sign-in cookie missing. Start sign-in again from this site.", code: "no_login_cookie" }, 400, clear);
+	if (state !== query.get("state") || !query.get("code"))
+		return reply({ error: "Sign-in expired or was started in another tab. Start again.", code: "state_mismatch" }, 400, clear);
 
 	const exchange = await fetch("https://github.com/login/oauth/access_token", {
 		method: "POST",
