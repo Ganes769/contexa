@@ -59,7 +59,6 @@ GITHUB_APP_ID="123456"
 GITHUB_INSTALLATION_ID="12345678"
 GITHUB_ALLOWED_OWNER="your-github-username"
 GITHUB_ALLOWED_REPO="your-default-repo"
-MCP_API_KEY="<output of: openssl rand -hex 32>"
 GITHUB_WEBHOOK_SECRET="<a separate output of: openssl rand -hex 32>"
 ```
 
@@ -80,14 +79,23 @@ npm run type-check
 
 ## Authentication
 
-Every `/mcp` request must include `MCP_API_KEY`, in either of two ways:
+`/mcp` accepts only GitHub sign-in (OAuth); there is no API key. Add the server by URL. The client opens a browser, you approve it and sign in with GitHub, and `explain_context` reads with your own GitHub permissions. A request without a token gets `401 Unauthorized` with a `WWW-Authenticate` header that points the client to `/.well-known/oauth-protected-resource/mcp`.
 
-- **Header:** `Authorization: Bearer <MCP_API_KEY>`, for Claude Code, curl and MCP Inspector.
-- **URL:** `/mcp?key=<MCP_API_KEY>`, for claude.ai connectors, which can't send custom headers.
+Because every read uses the signed-in user's token, `explain_context` answers from live GitHub data only. Webhook snapshots are still stored, but are never used for answers: the user might not be able to read what a snapshot holds.
 
-Requests without a valid key get `401 Unauthorized`. Treat a URL containing the key like a password: anyone who has it can read every repository the App can access. To rotate the key, run `npx wrangler secret put MCP_API_KEY` and update your clients.
+### Connect with GitHub sign-in
 
-The MCP endpoint uses API-key authentication. Clients that respond to a `401` by trying OAuth fail with errors like `Dynamic Client Registration rejected (HTTP 401)`. Send the key instead; see [Troubleshooting](#troubleshooting).
+The Worker is its own OAuth authorization server, using [`@cloudflare/workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider), and stores clients, grants and tokens in the `OAUTH_KV` namespace. It supports dynamic client registration at `/oauth/register`. Sign-in uses the same GitHub App client ID and secret as [web sign-in](#github-sign-in-for-the-web-app).
+
+The public MCP URL is on the website, `https://contexa-web-alpha.vercel.app/mcp`. The website's `vercel.json` forwards `/mcp`, `/authorize`, `/oauth/*` and the two `/.well-known/oauth-*` documents to the Worker. The Worker handles requests that reach its own hostname as if they came to `MCP_URL`'s origin, so the issuer, the token audience and the sign-in cookies all belong to the website.
+
+1. In the GitHub App settings, add these **Callback URLs** next to the web ones: `https://contexa-web-alpha.vercel.app/oauth/github/callback` and, for local dev, `http://localhost:8787/oauth/github/callback`.
+2. `vars.MCP_URL` in `wrangler.jsonc` is the public MCP URL. Local dev always uses `http://localhost:8787/mcp`.
+3. Connect a client by URL:
+   - **Claude Code:** `claude mcp add --transport http contexa https://contexa-web-alpha.vercel.app/mcp`. Run `/mcp`, choose `contexa` and authenticate.
+   - **claude.ai:** **Settings → Connectors → Add custom connector** with the URL `https://contexa-web-alpha.vercel.app/mcp`, then choose **Connect**.
+
+The browser shows a Contexa page naming the app that asked. Choose **Allow and sign in with GitHub**, then approve on GitHub. The client then reads only the repositories your GitHub account can read. Its Contexa token lasts up to an hour and refreshes on its own. When GitHub's eight-hour user token is close to expiring, the Worker renews it during that refresh. If you revoke the App's access on GitHub, the client asks you to sign in again.
 
 ### GitHub sign-in for the web app
 
@@ -98,7 +106,7 @@ GITHUB_CLIENT_ID="your-client-id"
 GITHUB_CLIENT_SECRET="your-client-secret"
 ```
 
-Apply the local migrations with `npx wrangler d1 migrations apply contexa-db --local`, then run `npm run dev -- --local`. Open <http://localhost:8787/auth/github> to sign in. After GitHub redirects back, `GET /auth/session` returns the signed-in user’s ID and login.
+Apply the local migrations with `npx wrangler d1 migrations apply contexa-db --local`, then run `npm run dev -- --local`. In the web app’s folder, run `npm run dev` too, open <http://localhost:5173> and choose **Sign in**. After GitHub redirects back, the Worker sends you to the web app, which shows your GitHub avatar and login. `GET /auth/session` returns the signed-in user’s ID and login as JSON for the web app to read.
 
 A same-origin web app can link its sign-in button to `/auth/github`, call `GET /api/context?repo=owner/repo&query=PR%2012` with its session cookie, and sign out with `POST /auth/logout`. For a separate frontend dev server, proxy these routes through the Worker origin or serve the frontend on the same origin. The Worker stores the user token in D1 and sends the browser an HTTP-only session cookie. Repository reads use the signed-in user’s GitHub permissions. Sessions expire after eight hours or when the token expires, whichever comes first.
 
@@ -112,15 +120,11 @@ npm run dev -- --local
 
 The checked-in D1 binding has `remote: true`. Use `--local` for an isolated local database. Plain `npm run dev` uses the remote database.
 
-The server runs at `http://localhost:8787/mcp`. Print a URL with your key:
-
-```bash
-echo "http://localhost:8787/mcp?key=$(grep '^MCP_API_KEY=' .dev.vars | cut -d= -f2- | tr -d '"')"
-```
+The server runs at `http://localhost:8787/mcp`. Clients sign in with GitHub, as described in [Connect with GitHub sign-in](#connect-with-github-sign-in).
 
 ## Testing
 
-Run `npm test` to build the Worker and test signed deliveries, updates, deletions, MCP access and fallback behavior with local Miniflare, temporary D1 storage and a simulated GitHub API. The suite uses generated credentials and needs no GitHub or Cloudflare account.
+Run `npm test` to build the Worker and test signed deliveries, updates, deletions, MCP sign-in and access with local Miniflare, temporary D1 storage and a simulated GitHub API. The suite uses generated credentials and needs no GitHub or Cloudflare account.
 
 ### MCP Inspector
 
@@ -131,50 +135,28 @@ Run `npm test` to build the Worker and test signed deliveries, updates, deletion
    npx @modelcontextprotocol/inspector
    ```
 
-3. In the Inspector, set **Transport Type** to **Streamable HTTP**.
-4. Send the key, using one of these:
-   - **URL:** paste the full URL from the command above, e.g. `http://localhost:8787/mcp?key=...`.
-   - **Header:** keep the URL as `http://localhost:8787/mcp`. Under **Authentication**, set **Header Name** to `Authorization` and **Bearer Token** to your `MCP_API_KEY`.
-5. Click **Connect**, open **Tools → List Tools**, choose `explain_context`, enter a `query` such as `PR 1`, and click **Run Tool**.
-
-A successful connection shows `POST /mcp` with status 200 in the requests list, and no `Discovery` or `Registration` requests.
+3. In the Inspector, set **Transport Type** to **Streamable HTTP** and the URL to `http://localhost:8787/mcp`.
+4. Click **Connect** and sign in with GitHub in the browser window the Inspector opens.
+5. Open **Tools → List Tools**, choose `explain_context`, enter a `query` such as `PR 1`, and click **Run Tool**.
 
 ### curl
 
+`/mcp` needs an OAuth access token, which curl can't get on its own. Use MCP Inspector, or check discovery:
+
 ```bash
-KEY=$(grep '^MCP_API_KEY=' .dev.vars | cut -d= -f2- | tr -d '"')
-call() {
-  curl -sS --compressed "http://localhost:8787/mcp?key=$KEY" \
-    -H 'Content-Type: application/json' \
-    -H 'Accept: application/json, text/event-stream' \
-    -d "$1"
-}
-
-# List tools
-call '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}'
-
-# Explain a PR in the default repo
-call '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"explain_context","arguments":{"query":"PR 1"}}}'
-
-# Explain an issue in the default repo
-call '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"explain_context","arguments":{"query":"issue 12"}}}'
-
-# Explain a file in another repo
-call '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"explain_context","arguments":{"query":"README.md","repo":"another-repo"}}}'
-
-# Search a topic
-call '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"explain_context","arguments":{"query":"auth"}}}'
+curl -si -X POST http://localhost:8787/mcp | grep -i www-authenticate
+curl -s http://localhost:8787/.well-known/oauth-authorization-server
 ```
 
-A missing PR or repository returns `isError: true` with "not found, or the GitHub App can't access that repository". A missing or wrong key returns `401 Unauthorized`.
+A missing PR or repository returns `isError: true` with "not found, or your GitHub account can't access that repository".
 
 ### Claude Code
 
 With `npm run dev -- --local` running:
 
 ```bash
-claude mcp add --transport http contexa-local http://localhost:8787/mcp \
-  --header "Authorization: Bearer $(grep '^MCP_API_KEY=' .dev.vars | cut -d= -f2- | tr -d '"')"
+claude mcp add --transport http contexa-local http://localhost:8787/mcp
+# In Claude Code, run /mcp, choose contexa-local and authenticate with GitHub.
 claude mcp list   # contexa-local should show as connected
 ```
 
@@ -189,7 +171,6 @@ npx wrangler secret put GITHUB_APP_ID
 npx wrangler secret put GITHUB_INSTALLATION_ID
 npx wrangler secret put GITHUB_ALLOWED_OWNER
 npx wrangler secret put GITHUB_ALLOWED_REPO
-npx wrangler secret put MCP_API_KEY
 npx wrangler secret put GITHUB_PRIVATE_KEY < ~/github-app-pkcs8.pem
 npx wrangler secret put GITHUB_WEBHOOK_SECRET
 npx wrangler secret put GITHUB_CLIENT_ID
@@ -199,11 +180,13 @@ npx wrangler d1 migrations apply contexa-db --remote
 npm run deploy
 ```
 
-`npx wrangler secret list` should show all nine names. Pushes and merges to `main` also deploy the Worker through `.github/workflows/deploy.yml`. Remote migrations are a separate step.
+`OAUTH_KV` in `wrangler.jsonc` must point to a KV namespace in your account. To make your own, run `npx wrangler kv namespace create contexa-oauth --binding OAUTH_KV` and put the printed ID in `wrangler.jsonc`.
+
+`npx wrangler secret list` should show all eight names. Pushes and merges to `main` also deploy the Worker through `.github/workflows/deploy.yml`. Remote migrations are a separate step.
 
 ### Enable GitHub deliveries
 
-1. Edit the [GitHub App registration](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration). Under **Webhook**, enable **Active** and enter `https://contexa.<your-subdomain>.workers.dev/webhooks/github` as the **Webhook URL**. Keep SSL verification enabled. Leave the MCP key out of this URL.
+1. Edit the [GitHub App registration](https://docs.github.com/en/apps/maintaining-github-apps/modifying-a-github-app-registration). Under **Webhook**, enable **Active** and enter `https://contexa.<your-subdomain>.workers.dev/webhooks/github` as the **Webhook URL**. Keep SSL verification enabled.
 2. Set **Webhook secret** to the same value as the deployed `GITHUB_WEBHOOK_SECRET`. GitHub signs each delivery with [HMAC-SHA256](https://docs.github.com/en/webhooks/using-webhooks/validating-webhook-deliveries).
 3. In **Permissions & events**, subscribe to the four events in the [connector table](#github-connector). Save the changes.
 4. Check **Advanced → Recent Deliveries** for a successful ping and a real event. After fixing a failure, [redeliver the event](https://docs.github.com/en/webhooks/testing-and-troubleshooting-webhooks/redelivering-webhooks).
@@ -213,18 +196,19 @@ The endpoint returns `200` for a valid ping or processed event and `204` for an 
 ### Connect claude.ai
 
 1. **Settings → Connectors → Add custom connector**.
-2. URL: `https://contexa.<your-subdomain>.workers.dev/mcp?key=<MCP_API_KEY>`. Leave the OAuth fields empty.
-3. Start a new chat, enable the connector, and ask: "Use explain_context to explain PR 1".
-
-If you change the URL or key, remove the connector and add it again.
+2. URL: `https://contexa-web-alpha.vercel.app/mcp`. Leave the OAuth fields empty.
+3. Choose **Connect**, then **Allow and sign in with GitHub**, and approve on GitHub.
+4. Start a new chat, enable the connector, and ask: "Use explain_context to explain PR 1 in owner/repo".
 
 ## Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
-| `Dynamic Client Registration rejected (HTTP 401)`, or `/register` and `/.well-known/...` requests failing | The client didn't send the key and fell back to OAuth, which this server doesn't support. Add `?key=` to the URL or set the `Authorization` header, clear any saved OAuth state in the client, and connect again. In MCP Inspector, a private browser window or restarting the Inspector clears it. |
-| `401 Unauthorized` with the key included | The key doesn't match the server's. Locally, restart `npm run dev` after editing `.dev.vars`. Deployed, set the secret again with `npx wrangler secret put MCP_API_KEY`. |
+| GitHub says `The redirect_uri is not associated with this application` during MCP sign-in | Add `https://contexa-web-alpha.vercel.app/oauth/github/callback` (or `http://localhost:8787/oauth/github/callback` locally) to the GitHub App's Callback URLs. See [Connect with GitHub sign-in](#connect-with-github-sign-in). |
+| The client's sign-in ends with `server_error` and `GitHub sign-in failed: …` | GitHub refused the Worker's client credentials, or the code had expired. Check `GITHUB_CLIENT_ID` and `GITHUB_CLIENT_SECRET` on the Worker, then connect again. |
+| `Couldn't connect` page after choosing Allow | The page was open for over ten minutes, was used already, or the browser lost its cookies. Start connecting again from the client. |
+| `401 Unauthorized` | The request has no valid Contexa token. Sign in again from the client. Clients configured with the old `?key=` URL or `Authorization: Bearer <key>` header must be removed and added again by URL alone. |
 | `GitHub request failed (network error)` | `GITHUB_PRIVATE_KEY` is missing or not PKCS#8, or another GitHub variable is missing. |
-| `not found, or the GitHub App can't access that repository` | The PR, file or repository doesn't exist, or the App isn't installed on that repository. |
+| `not found, or your GitHub account can't access that repository` | Signed in with GitHub: the PR, file or repository doesn't exist, or your account can't read it. For an organization's repositories, the GitHub App must also be installed there. |
 | `Schema appears to be from zod 3` | Install zod 4: `npm install zod@^4.6.7`. |
-| claude.ai connector asks you to sign in again | Its URL is missing `?key=`. Remove the connector and add it with the full URL. |
+| The client asks you to sign in again | The grant expired or GitHub access was revoked. Sign in again. |

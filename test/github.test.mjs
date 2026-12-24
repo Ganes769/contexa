@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { after, before, beforeEach, test } from "node:test";
 import { Miniflare, Response } from "miniflare";
@@ -8,6 +8,7 @@ import { unstable_readConfig, unstable_splitSqlQuery } from "wrangler";
 const hook = "https://worker.test/webhooks/github";
 const mcp = "https://worker.test/mcp";
 const secret = randomBytes(32).toString("hex");
+// A shared API key, which /mcp no longer accepts.
 const key = randomBytes(32).toString("hex");
 const repository = { id: 42, full_name: "demo/project", private: true };
 const envelope = { installation: { id: 17 }, repository, action: "opened" };
@@ -66,11 +67,12 @@ const worker = new Miniflare({
         },
         env: {
           contexa_db: { type: "d1", id: "isolated-test-db" },
+          OAUTH_KV: { type: "kv", id: "isolated-oauth-kv" },
+          MCP_URL: { type: "text", value: mcp },
           GITHUB_WEBHOOK_SECRET: { type: "text", value: secret },
           GITHUB_INSTALLATION_ID: { type: "text", value: "17" },
           GITHUB_ALLOWED_OWNER: { type: "text", value: "demo" },
           GITHUB_ALLOWED_REPO: { type: "text", value: "project" },
-          MCP_API_KEY: { type: "text", value: key },
           GITHUB_CLIENT_ID: { type: "text", value: "test-client" },
           GITHUB_CLIENT_SECRET: { type: "text", value: "test-client-secret" },
           GITHUB_CALLBACK_URL: { type: "text", value: "https://worker.test/auth/github/callback" },
@@ -108,6 +110,7 @@ const worker = new Miniflare({
 });
 
 let db;
+let userToken;
 before(async () => {
   db = await worker.getD1Database("contexa_db");
   for (const file of readdirSync("migrations")
@@ -116,6 +119,7 @@ before(async () => {
     const sql = readFileSync("migrations/" + file, "utf8");
     await db.batch(unstable_splitSqlQuery(sql).map((statement) => db.prepare(statement)));
   }
+  userToken = (await signIn()).access_token;
 });
 after(() => worker.dispose());
 beforeEach(async () => {
@@ -157,11 +161,60 @@ async function deliver(event, data) {
   assert.equal(res.status, 200, await res.text());
 }
 
-async function explain(query) {
+// Signs in an MCP client through /authorize and a faked GitHub; returns Contexa's token response.
+async function signIn(origin = "https://worker.test") {
+  const call = (path, options) => worker.dispatchFetch(origin + path, { redirect: "manual", ...options });
+  const redirectUri = "https://client.test/callback";
+  const { client_id } = await (
+    await call("/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_name: "Test", redirect_uris: [redirectUri], token_endpoint_auth_method: "none" }),
+    })
+  ).json();
+  const verifier = randomBytes(32).toString("base64url");
+  const cookies = new Map();
+  const consent = await call(
+    "/authorize?" +
+      new URLSearchParams({
+        response_type: "code",
+        client_id,
+        redirect_uri: redirectUri,
+        scope: "contexa:read",
+        code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+        code_challenge_method: "S256",
+        resource: mcp,
+      }),
+  );
+  const handle = (await consent.text()).match(/name="handle" value="([^"]+)"/)[1];
+  const approved = await call("/authorize", {
+    method: "POST",
+    headers: { cookie: jar(cookies, consent), "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ handle, decision: "approve" }),
+  });
+  const state = new URL(approved.headers.get("location")).searchParams.get("state");
+  routes.set("/login/oauth/access_token", { access_token: "user-token", expires_in: 28800 });
+  routes.set("/user", { id: 42, login: "alice" });
+  const back = await call("/oauth/github/callback?" + new URLSearchParams({ code: "c", state }), {
+    headers: { cookie: jar(cookies, approved) },
+  });
+  routes.delete("/login/oauth/access_token");
+  routes.delete("/user");
+  const code = new URL(back.headers.get("location")).searchParams.get("code");
+  return (
+    await call("/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", client_id, code, redirect_uri: redirectUri, code_verifier: verifier, resource: mcp }),
+    })
+  ).json();
+}
+
+async function explain(query, token = userToken) {
   const res = await worker.dispatchFetch(mcp, {
     method: "POST",
     headers: {
-      Authorization: "Bearer " + key,
+      Authorization: "Bearer " + token,
       "Content-Type": "application/json",
       Accept: "application/json, text/event-stream",
     },
@@ -189,6 +242,9 @@ test("webhooks and MCP require independent credentials", async () => {
     (await worker.dispatchFetch(mcp, { headers: { Authorization: "Bearer " + secret } })).status,
     401,
   );
+  // MCP takes only GitHub sign-in: an API key, in the header or the URL, is refused.
+  assert.equal((await worker.dispatchFetch(mcp, { method: "POST", headers: { Authorization: "Bearer " + key } })).status, 401);
+  assert.equal((await worker.dispatchFetch(mcp + "?key=" + key, { method: "POST" })).status, 401);
   assert.equal(
     (
       await send(
@@ -274,33 +330,27 @@ test("PR discussion and inline review comments with the same ID update independe
   );
 });
 
-test("MCP prefers live data and only uses matching PR snapshots on a GitHub server error", async () => {
+test("MCP reads live data as the signed-in user and never answers from webhook snapshots", async () => {
   await deliver("pull_request", { pull_request: pr });
   await deliver("pull_request_review_comment", { action: "created", pull_request: pr, comment: review });
   assert.match(await explain("#3"), /Live PR/);
+  // The user may not be able to read what a snapshot holds, so a GitHub outage is an error.
   routes.set("/pulls/3", 503);
   routes.set("/pulls/3/comments", 502);
-  const fallback = await explain("PR 3");
-  assert.match(fallback, /Stored PR/);
-  assert.match(fallback, /Check the branch/);
-  assert.match(fallback, /GitHub webhook snapshot/);
-  routes.set("", { ...repository, id: 78 });
-  assert.match(await explain("#3"), /GitHub request failed/);
-  routes.set("", repository);
+  const outage = await explain("PR 3");
+  assert.match(outage, /GitHub request failed \(50[23]\)/);
+  assert.doesNotMatch(outage, /Stored PR|Check the branch/);
   routes.set("/pulls/3", 404);
-  assert.match(await explain("#3"), /not found/);
+  assert.match(await explain("#3"), /not found, or your GitHub account can't access that repository/);
 });
 
-test("MCP can explain issues, including stored discussions, and refuses denied access", async () => {
+test("MCP explains issues and refuses denied access", async () => {
   await deliver("issues", { issue });
   await deliver("issue_comment", { action: "created", issue, comment });
+  assert.match(await explain("issue #2"), /Live issue/);
   routes.set("/issues/2/comments", 500);
-  const result = await explain("issue #2");
-  assert.match(result, /Live issue/);
-  assert.match(result, /Repro steps/);
+  assert.match(await explain("issue #2"), /GitHub request failed \(500\)/);
   routes.set("/issues/2/comments", []);
-  routes.set("/issues/2", 502);
-  assert.match(await explain("issue 2"), /Bug report/);
   routes.set("/issues/2", 403);
   assert.match(await explain("issue 2"), /GitHub request failed \(403\)/);
 });
@@ -393,4 +443,147 @@ test("the Worker uses the configured public callback when reached through Vercel
   assert.equal(start.status, 302);
   assert.equal(new URL(start.headers.get("location")).searchParams.get("redirect_uri"), "https://worker.test/auth/github/callback");
   assert.match(start.headers.get("set-cookie"), /__Host-contexa_login=/);
+});
+
+// Cookies a browser would send next: the latest value of each, minus the ones cleared.
+function jar(cookies, response) {
+  for (const line of response.headers.getSetCookie()) {
+    const [pair] = line.split(";");
+    const name = pair.slice(0, pair.indexOf("="));
+    if (/max-age=0\b/i.test(line)) cookies.delete(name);
+    else cookies.set(name, pair);
+  }
+  return [...cookies.values()].join("; ");
+}
+
+test("MCP clients sign in with GitHub and read with the user's own token", async () => {
+  const origin = "https://worker.test";
+  const call = (path, options) => worker.dispatchFetch(origin + path, { redirect: "manual", ...options });
+
+  const challenge = await call("/mcp", { method: "POST" });
+  assert.equal(challenge.status, 401);
+  assert.match(challenge.headers.get("www-authenticate"), /resource_metadata="https:\/\/worker.test\/.well-known\/oauth-protected-resource\/mcp"/);
+  const metadata = await (await call("/.well-known/oauth-authorization-server")).json();
+  assert.equal(metadata.registration_endpoint, origin + "/oauth/register");
+
+  const redirectUri = "https://client.test/callback";
+  const registered = await call("/oauth/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ client_name: "Test <client>", redirect_uris: [redirectUri], token_endpoint_auth_method: "none" }),
+  });
+  assert.equal(registered.status, 201, await registered.clone().text());
+  const { client_id } = await registered.json();
+
+  const verifier = randomBytes(32).toString("base64url");
+  const codeChallenge = createHash("sha256").update(verifier).digest("base64url");
+  const authorize = "/authorize?" + new URLSearchParams({
+    response_type: "code",
+    client_id,
+    redirect_uri: redirectUri,
+    scope: "contexa:read",
+    state: "client-state",
+    code_challenge: codeChallenge,
+    code_challenge_method: "S256",
+    resource: mcp,
+  });
+  const cookies = new Map();
+  const consent = await call(authorize);
+  assert.equal(consent.status, 200);
+  const html = await consent.text();
+  assert.match(html, /Allow Test &#60;client&#62; to use Contexa\?/);
+  const handle = html.match(/name="handle" value="([^"]+)"/)[1];
+
+  const denied = await call("/authorize", {
+    method: "POST",
+    headers: { cookie: jar(new Map(cookies), consent), "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ handle, decision: "deny" }),
+  });
+  assert.equal(denied.status, 302);
+  assert.equal(new URL(denied.headers.get("location")).searchParams.get("error"), "access_denied");
+
+  const again = await call(authorize);
+  const handle2 = (await again.text()).match(/name="handle" value="([^"]+)"/)[1];
+  const approved = await call("/authorize", {
+    method: "POST",
+    headers: { cookie: jar(cookies, again), "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ handle: handle2, decision: "approve" }),
+  });
+  assert.equal(approved.status, 302);
+  const github = new URL(approved.headers.get("location"));
+  assert.equal(github.origin + github.pathname, "https://github.com/login/oauth/authorize");
+  assert.equal(github.searchParams.get("redirect_uri"), origin + "/oauth/github/callback");
+  assert.equal(github.searchParams.get("client_id"), "test-client");
+
+  const githubTokens = [];
+  routes.set("/login/oauth/access_token", async (request) => {
+    const params = new URLSearchParams(await request.text());
+    assert.equal(params.get("client_secret"), "test-client-secret");
+    githubTokens.push(params.get("grant_type") ?? "authorization_code");
+    if (params.get("grant_type") === "refresh_token") {
+      assert.equal(params.get("refresh_token"), "github-refresh-1");
+      return Response.json({ access_token: "user-token-2", expires_in: 28800, refresh_token: "github-refresh-2" });
+    }
+    const challenge = createHash("sha256").update(params.get("code_verifier")).digest("base64url");
+    assert.equal(challenge, github.searchParams.get("code_challenge"));
+    assert.equal(params.get("redirect_uri"), origin + "/oauth/github/callback");
+    // Expires within the hour, so the first refresh also refreshes GitHub.
+    return Response.json({ access_token: "user-token", expires_in: 600, refresh_token: "github-refresh-1" });
+  });
+  routes.set("/user", { id: 42, login: "alice" });
+  const callbackUrl = "/oauth/github/callback?" + new URLSearchParams({ code: "github-code", state: github.searchParams.get("state") });
+  assert.equal((await call(callbackUrl)).status, 400, "the callback needs the browser's binding cookie");
+  const back = await call(callbackUrl, { headers: { cookie: jar(cookies, approved) } });
+  assert.equal(back.status, 302, await back.clone().text());
+  const toClient = new URL(back.headers.get("location"));
+  assert.equal(toClient.origin + toClient.pathname, redirectUri);
+  assert.equal(toClient.searchParams.get("state"), "client-state");
+
+  const tokenRequest = (body) =>
+    call("/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ client_id, resource: mcp, ...body }),
+    });
+  const tokens = await (
+    await tokenRequest({ grant_type: "authorization_code", code: toClient.searchParams.get("code"), redirect_uri: redirectUri, code_verifier: verifier })
+  ).json();
+  assert.ok(tokens.access_token, JSON.stringify(tokens));
+  assert.ok(tokens.expires_in <= 600, "the Contexa token doesn't outlive the GitHub token");
+
+  const seen = [];
+  routes.set("/issues/2", (request) => {
+    seen.push(request.headers.get("authorization"));
+    return Response.json(issue);
+  });
+  assert.match(await explain("issue 2", tokens.access_token), /Bug report/);
+  assert.match(seen.pop(), /^(bearer|token) user-token$/i);
+
+  const refreshed = await (await tokenRequest({ grant_type: "refresh_token", refresh_token: tokens.refresh_token })).json();
+  assert.ok(refreshed.access_token, JSON.stringify(refreshed));
+  assert.deepEqual(githubTokens, ["authorization_code", "refresh_token"]);
+  await explain("issue 2", refreshed.access_token);
+  assert.match(seen.pop(), /^(bearer|token) user-token-2$/i);
+});
+
+test("MCP requests the website forwards to the Worker's hostname use the public MCP URL", async () => {
+  const forwarded = "https://contexa.ganesh-mcp.workers.dev";
+  const challenge = await worker.dispatchFetch(forwarded + "/mcp", { method: "POST" });
+  assert.equal(challenge.status, 401);
+  assert.match(challenge.headers.get("www-authenticate"), /resource_metadata="https:\/\/worker.test\/.well-known\/oauth-protected-resource\/mcp"/);
+  const resource = await (await worker.dispatchFetch(forwarded + "/.well-known/oauth-protected-resource/mcp")).json();
+  assert.equal(resource.resource, mcp);
+  const { access_token } = await signIn(forwarded);
+  assert.ok(access_token);
+  routes.set("/issues/2", (request) => {
+    assert.match(request.headers.get("authorization"), /^(bearer|token) user-token$/i);
+    return Response.json(issue);
+  });
+  const res = await worker.dispatchFetch(forwarded + "/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + access_token, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "explain_context", arguments: { query: "issue 2" } } }),
+  });
+  assert.equal(res.status, 200, await res.clone().text());
+  assert.match(await res.text(), /Bug report/);
 });

@@ -19,7 +19,9 @@
 	},
 	"upload_source_maps": true,
 	"vars": {
-		"GITHUB_CALLBACK_URL": "https://contexa-web-alpha.vercel.app/auth/github/callback"
+		"GITHUB_CALLBACK_URL": "https://contexa-web-alpha.vercel.app/auth/github/callback",
+		// Public MCP endpoint (the website forwards it here); the OAuth token audience. Local dev uses http://localhost:8787/mcp.
+		"MCP_URL": "https://contexa-web-alpha.vercel.app/mcp"
 	},
 	"secrets": {
 		"required": [
@@ -27,7 +29,6 @@
 			"GITHUB_INSTALLATION_ID",
 			"GITHUB_ALLOWED_OWNER",
 			"GITHUB_ALLOWED_REPO",
-			"MCP_API_KEY",
 			"GITHUB_PRIVATE_KEY",
 			"GITHUB_WEBHOOK_SECRET",
 			"GITHUB_CLIENT_ID",
@@ -40,6 +41,19 @@
 			"database_name": "contexa-db",
 			"database_id": "5fa18069-7a1f-4bb0-8665-67c3992ffac9",
 			"remote": true
+		}
+	],
+	// OAuth clients, grants and tokens for MCP sign-in (@cloudflare/workers-oauth-provider).
+	"kv_namespaces": [
+		{
+			"binding": "OAUTH_KV",
+			"id": "d0f10f67c8334cc288525bbd33af09f6"
+		}
+	],
+	"kv_namespaces": [
+		{
+			"binding": "OAUTH_KV",
+			"id": "d0f10f67c8334cc288525bbd33af09f6"
 		}
 	]
 	/**

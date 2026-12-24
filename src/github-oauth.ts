@@ -1,6 +1,8 @@
 import { gatherEvidence } from "./github";
 
 const localCallback = "http://localhost:8787/auth/github/callback";
+// The web app's Vite dev server. Cookies ignore the port, so it sees the session set here.
+const localWebApp = "http://localhost:5173/";
 const loginCookie = "contexa_login";
 const sessionCookie = "contexa_session";
 const encoder = new TextEncoder();
@@ -12,11 +14,11 @@ function encode(bytes: Uint8Array) {
 		.replace(/=+$/, "");
 }
 
-function randomToken() {
+export function randomToken() {
 	return encode(crypto.getRandomValues(new Uint8Array(32)));
 }
 
-async function digest(value: string) {
+export async function digest(value: string) {
 	return encode(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value))));
 }
 
@@ -40,6 +42,63 @@ function reply(body: unknown, status = 200, headers?: HeadersInit) {
 	return response;
 }
 
+export type GitHubToken =
+	| { ok: true; access_token: string; expires_in?: number; refresh_token?: string; refresh_token_expires_in?: number }
+	| { ok: false; status?: number; code: string; detail: string };
+
+/**
+ * Calls GitHub's token endpoint with the App's client credentials: a code exchange
+ * (`code`, `redirect_uri`, `code_verifier`) or a refresh (`grant_type`, `refresh_token`).
+ * A failure carries `status` when GitHub answered with an HTTP error, otherwise GitHub's
+ * own OAuth error code and description.
+ */
+export async function requestGitHubToken(env: Env, params: Record<string, string>): Promise<GitHubToken> {
+	const response = await fetch("https://github.com/login/oauth/access_token", {
+		method: "POST",
+		headers: { Accept: "application/json" },
+		body: new URLSearchParams({
+			client_id: env.GITHUB_CLIENT_ID,
+			client_secret: env.GITHUB_CLIENT_SECRET,
+			...params,
+		}),
+	});
+	if (!response.ok)
+		return { ok: false, status: response.status, code: "http_" + response.status, detail: "GitHub token exchange failed." };
+	const token = await response.json<{
+		access_token?: string;
+		expires_in?: number;
+		refresh_token?: string;
+		refresh_token_expires_in?: number;
+		error?: string;
+		error_description?: string;
+	}>();
+	if (!token.access_token) {
+		const code = (token.error ?? "no_access_token").slice(0, 64);
+		return { ok: false, code, detail: (token.error_description ?? code).slice(0, 200) };
+	}
+	return {
+		ok: true,
+		access_token: token.access_token,
+		expires_in: token.expires_in,
+		refresh_token: token.refresh_token,
+		refresh_token_expires_in: token.refresh_token_expires_in,
+	};
+}
+
+/** The signed-in GitHub user for a user token, or null when GitHub won't say. */
+export async function fetchGitHubUser(token: string) {
+	const profile = await fetch("https://api.github.com/user", {
+		headers: {
+			Authorization: `Bearer ${token}`,
+			"User-Agent": "contexa",
+			Accept: "application/vnd.github+json",
+		},
+	});
+	if (!profile.ok) return null;
+	const { id, login } = await profile.json<{ id: number; login: string }>();
+	return { id, login };
+}
+
 async function finishLogin(request: Request, env: Env, callback: URL) {
 	const secure = callback.protocol === "https:";
 	const query = new URL(request.url).searchParams;
@@ -55,31 +114,19 @@ async function finishLogin(request: Request, env: Env, callback: URL) {
 	if (state !== query.get("state") || !query.get("code"))
 		return reply({ error: "Sign-in expired or was started in another tab. Start again.", code: "state_mismatch" }, 400, clear);
 
-	const exchange = await fetch("https://github.com/login/oauth/access_token", {
-		method: "POST",
-		headers: { Accept: "application/json" },
-		body: new URLSearchParams({
-			client_id: env.GITHUB_CLIENT_ID,
-			client_secret: env.GITHUB_CLIENT_SECRET,
-			redirect_uri: callback.href,
-			code: query.get("code")!,
-			code_verifier: verifier,
-		}),
+	const token = await requestGitHubToken(env, {
+		code: query.get("code")!,
+		redirect_uri: callback.href,
+		code_verifier: verifier,
 	});
-	if (!exchange.ok) return reply({ error: "GitHub token exchange failed." }, 502, clear);
-	const token = await exchange.json<{ access_token?: string; expires_in?: number }>();
-	if (!token.access_token)
-		return reply({ error: "GitHub declined sign-in. Start again." }, 401, clear);
+	if (!token.ok) {
+		if (token.status) return reply({ error: "GitHub token exchange failed." }, 502, clear);
+		return reply({ error: "GitHub declined sign-in: " + token.detail, code: token.code }, 401, clear);
+	}
 
-	const profile = await fetch("https://api.github.com/user", {
-		headers: {
-			Authorization: `Bearer ${token.access_token}`,
-			"User-Agent": "contexa",
-			Accept: "application/vnd.github+json",
-		},
-	});
-	if (!profile.ok) return reply({ error: "Could not verify GitHub identity." }, 502, clear);
-	const { id, login } = await profile.json<{ id: number; login: string }>();
+	const user = await fetchGitHubUser(token.access_token);
+	if (!user) return reply({ error: "Could not verify GitHub identity." }, 502, clear);
+	const { id, login } = user;
 	const age = Math.min(token.expires_in ?? 28800, 28800);
 	const session = randomToken();
 	const db = env.contexa_db;
@@ -95,7 +142,13 @@ async function finishLogin(request: Request, env: Env, callback: URL) {
 			)
 			.bind(await digest(session), id, login, token.access_token, age),
 	]);
-	const response = reply(null, 303, { ...clear, Location: callback.origin === "https://contexa-web-alpha.vercel.app" ? callback.origin + "/" : "/auth/session" });
+	const home =
+		callback.href === localCallback
+			? localWebApp
+			: callback.origin === "https://contexa-web-alpha.vercel.app"
+				? callback.origin + "/"
+				: "/auth/session";
+	const response = reply(null, 303, { ...clear, Location: home });
 	response.headers.append("Set-Cookie", setCookie(sessionCookie, session, age, secure));
 	return response;
 }

@@ -21,13 +21,14 @@ Answer with:
 
 Omit sections with nothing to say, except Unknowns.`;
 
-export function registerExplainContext(server: McpServer, env: Env) {
+/** `userToken`: the signed-in user's GitHub token. Every read uses it. */
+export function registerExplainContext(server: McpServer, env: Env, userToken: string) {
   server.registerTool(
     "explain_context",
     {
       description:
         "Use when the user asks why code exists, what a pull request changed, what an issue discusses, or the history behind a file or topic " +
-        `in a GitHub repository. Works on any repo the ${env.GITHUB_ALLOWED_OWNER} GitHub App can read; ` +
+        "in a GitHub repository. Works on any repo the signed-in GitHub user can read; " +
         `set \`repo\` to the one the user names, or omit it for ${env.GITHUB_ALLOWED_OWNER}/${env.GITHUB_ALLOWED_REPO}. ` +
         "Fetches the PR, issue, file history or matching PRs from GitHub and returns them with instructions for explaining them.",
       inputSchema: z.object({
@@ -49,12 +50,12 @@ export function registerExplainContext(server: McpServer, env: Env) {
       try {
         const subject = resolveSubject(env, query, repo);
         target = `${subject.owner}/${subject.repo}`;
-        evidence = await gatherEvidence(env, subject.subject, target);
+        evidence = await gatherEvidence(env, subject.subject, target, userToken);
       } catch (error) {
         const status = (error as { status?: number }).status;
         const reason =
           status === 404
-            ? "not found, or the GitHub App can't access that repository"
+            ? "not found, or your GitHub account can't access that repository"
             : status
               ? `GitHub request failed (${status})`
               : (error as Error).message.startsWith("Invalid repo")
