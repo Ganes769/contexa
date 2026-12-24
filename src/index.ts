@@ -1,3 +1,4 @@
+import { handleWebRequest } from "./github-oauth";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { handleGitHubWebhook } from "./connectors/github/webhook";
@@ -25,7 +26,26 @@ function authorized(request: Request, key: string) {
 
 export default {
   fetch(request: Request, env: Env, ctx: ExecutionContext) {
-    if (new URL(request.url).pathname === "/webhooks/github") {
+    const path = new URL(request.url).pathname;
+    if (request.method === "GET" || request.method === "HEAD") {
+      if (path === "/favicon.ico") return new Response(null, { status: 204 });
+      if (path === "/") {
+        // Start sign-in on the callback's origin so the login cookie is there when GitHub returns.
+        const url = new URL(request.url);
+        const callback = new URL(env.GITHUB_CALLBACK_URL);
+        const signIn = url.hostname === "localhost" ? "/auth/github" : callback.origin + "/auth/github";
+        const page = `<!doctype html><html lang="en"><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1"><title>Contexa</title>
+          <main><h1>Contexa</h1><a href="${signIn}">Sign in with GitHub</a></main></html>`;
+        return new Response(request.method === "HEAD" ? null : page, {
+          headers: { "Content-Type": "text/html; charset=utf-8", "Referrer-Policy": "no-referrer" },
+        });
+      }
+    }
+    if (["/auth/github", "/auth/github/callback", "/auth/session", "/auth/logout", "/api/context"].includes(path)) {
+      return handleWebRequest(request, env);
+    }
+    if (path === "/webhooks/github") {
       return handleGitHubWebhook(request, env);
     }
 

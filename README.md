@@ -39,7 +39,7 @@ Redeliveries and older updates do not overwrite newer snapshots. Deleting a comm
 ### 1. GitHub App
 
 1. GitHub → **Settings → Developer settings → GitHub Apps → New GitHub App**.
-2. Leave **Callback URL** empty and **Request user authorization (OAuth) during installation** unchecked. Enable the webhook [after deploying the Worker](#enable-github-deliveries).
+2. For local web sign-in, set **Callback URL** to `http://localhost:8787/auth/github/callback`. Leave **Request user authorization (OAuth) during installation** unchecked. Enable the webhook [after deploying the Worker](#enable-github-deliveries).
 3. **Repository permissions**, all **Read-only**: Contents, Pull requests, Issues, Metadata. Everything else: **No access**.
 4. Install the App on the repositories it should read. The number at the end of the installation page URL is the installation ID.
 5. Generate a private key and convert it to PKCS#8, which Workers requires:
@@ -87,7 +87,22 @@ Every `/mcp` request must include `MCP_API_KEY`, in either of two ways:
 
 Requests without a valid key get `401 Unauthorized`. Treat a URL containing the key like a password: anyone who has it can read every repository the App can access. To rotate the key, run `npx wrangler secret put MCP_API_KEY` and update your clients.
 
-The server does not support OAuth. Clients that respond to a `401` by trying OAuth fail with errors like `Dynamic Client Registration rejected (HTTP 401)`. Send the key instead; see [Troubleshooting](#troubleshooting).
+The MCP endpoint uses API-key authentication. Clients that respond to a `401` by trying OAuth fail with errors like `Dynamic Client Registration rejected (HTTP 401)`. Send the key instead; see [Troubleshooting](#troubleshooting).
+
+### GitHub sign-in for the web app
+
+In the existing GitHub App settings, copy the **Client ID** and generate a **client secret**. Add these entries to the local Worker’s `.dev.vars`:
+
+```dotenv
+GITHUB_CLIENT_ID="your-client-id"
+GITHUB_CLIENT_SECRET="your-client-secret"
+```
+
+Apply the local migrations with `npx wrangler d1 migrations apply contexa-db --local`, then run `npm run dev -- --local`. Open <http://localhost:8787/auth/github> to sign in. After GitHub redirects back, `GET /auth/session` returns the signed-in user’s ID and login.
+
+A same-origin web app can link its sign-in button to `/auth/github`, call `GET /api/context?repo=owner/repo&query=PR%2012` with its session cookie, and sign out with `POST /auth/logout`. For a separate frontend dev server, proxy these routes through the Worker origin or serve the frontend on the same origin. The Worker stores the user token in D1 and sends the browser an HTTP-only session cookie. Repository reads use the signed-in user’s GitHub permissions. Sessions expire after eight hours or when the token expires, whichever comes first.
+
+For deployment, register the HTTPS callback in the GitHub App and set `vars.GITHUB_CALLBACK_URL` in `wrangler.jsonc` to that exact URL ending in `/auth/github/callback`. Configure the client ID and secret on the deployed Worker and apply the D1 migrations before enabling sign-in.
 
 ## Run locally
 
@@ -177,12 +192,14 @@ npx wrangler secret put GITHUB_ALLOWED_REPO
 npx wrangler secret put MCP_API_KEY
 npx wrangler secret put GITHUB_PRIVATE_KEY < ~/github-app-pkcs8.pem
 npx wrangler secret put GITHUB_WEBHOOK_SECRET
+npx wrangler secret put GITHUB_CLIENT_ID
+npx wrangler secret put GITHUB_CLIENT_SECRET
 npx wrangler d1 migrations apply contexa-db --remote
 
 npm run deploy
 ```
 
-`npx wrangler secret list` should show all seven names. Pushes and merges to `main` also deploy the Worker through `.github/workflows/deploy.yml`. Remote migrations are a separate step.
+`npx wrangler secret list` should show all nine names. Pushes and merges to `main` also deploy the Worker through `.github/workflows/deploy.yml`. Remote migrations are a separate step.
 
 ### Enable GitHub deliveries
 

@@ -71,6 +71,9 @@ const worker = new Miniflare({
           GITHUB_ALLOWED_OWNER: { type: "text", value: "demo" },
           GITHUB_ALLOWED_REPO: { type: "text", value: "project" },
           MCP_API_KEY: { type: "text", value: key },
+          GITHUB_CLIENT_ID: { type: "text", value: "test-client" },
+          GITHUB_CLIENT_SECRET: { type: "text", value: "test-client-secret" },
+          GITHUB_CALLBACK_URL: { type: "text", value: "https://worker.test/auth/github/callback" },
           GITHUB_APP_ID: { type: "text", value: "123" },
           GITHUB_PRIVATE_KEY: {
             type: "text",
@@ -83,7 +86,7 @@ const worker = new Miniflare({
       dev: {
         outboundService: {
           type: "fetcher",
-          handler(request) {
+          async handler(request) {
             const path = new URL(request.url).pathname;
             if (path === "/app/installations/17/access_tokens") {
               return Response.json({
@@ -92,6 +95,7 @@ const worker = new Miniflare({
               });
             }
             const data = routes.get(path.replace(/^\/repos\/demo\/project/, ""));
+            if (typeof data === "function") return data(request);
             if (typeof data === "number")
               return Response.json({ message: "Unavailable" }, { status: data });
             if (!data) throw new Error("Unexpected GitHub request " + path);
@@ -338,4 +342,55 @@ test("GitHub issue and PR links select the linked repository", async () => {
   assert.match(result, /Linked issue/);
   assert.match(result, /Repository \(data\): "demo\/another"/);
   assert.match(await explain(pr.html_url + "#discussion_r100"), /Live PR/);
+});
+
+test("GitHub browser sign-in binds the callback and scopes evidence to the user", async () => {
+  const origin = "https://worker.test";
+  const call = (path, options) => worker.dispatchFetch(origin + path, { redirect: "manual", ...options });
+  const home = await call("/");
+  assert.equal(home.status, 200);
+  assert.match(await home.text(), /href="https:\/\/worker.test\/auth\/github"/);
+  assert.equal((await call("/favicon.ico")).status, 204);
+  const start = await call("/auth/github");
+  assert.equal(start.status, 302);
+  const authorize = new URL(start.headers.get("location"));
+  assert.equal(authorize.origin, "https://github.com");
+  assert.equal(authorize.searchParams.get("redirect_uri"), origin + "/auth/github/callback");
+  const login = start.headers.get("set-cookie").split(";")[0];
+  const callback = "/auth/github/callback?code=temporary&state=";
+  const state = authorize.searchParams.get("state");
+  assert.equal((await call(callback + state)).status, 400);
+  assert.equal((await call(callback + "wrong", { headers: { cookie: login } })).status, 400);
+  routes.set("/login/oauth/access_token", async (request) => {
+    const params = new URLSearchParams(await request.text());
+    const challenge = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(params.get("code_verifier")));
+    assert.equal(Buffer.from(challenge).toString("base64url"), authorize.searchParams.get("code_challenge"));
+    assert.equal(params.get("client_secret"), "test-client-secret");
+    return Response.json({ access_token: "user-token", expires_in: 3600 });
+  });
+  routes.set("/user", (request) => {
+    assert.equal(request.headers.get("authorization"), "Bearer user-token");
+    return Response.json({ id: 42, login: "alice" });
+  });
+  const done = await call(callback + state, { headers: { cookie: login } });
+  assert.equal(done.status, 303);
+  const session = done.headers.getSetCookie().find((c) => c.includes("contexa_session=")).split(";")[0];
+  const headers = { cookie: session };
+  assert.deepEqual(await (await call("/auth/session", { headers })).json(), { id: 42, login: "alice" });
+  routes.set("/issues/2", (request) => {
+    assert.match(request.headers.get("authorization"), /^(bearer|token) user-token$/i);
+    return Response.json(issue);
+  });
+  assert.equal((await (await call("/api/context?query=issue%202", { headers })).json()).title, issue.title);
+  routes.set("/issues/2", 404);
+  assert.equal((await call("/api/context?query=issue%202", { headers })).status, 404);
+  assert.equal((await call("/auth/logout", { method: "POST", headers: { ...headers, Origin: origin } })).status, 200);
+  assert.equal((await call("/auth/session", { headers })).status, 401);
+});
+
+test("the Worker uses the configured public callback when reached through Vercel", async () => {
+  const start = await worker.dispatchFetch("https://contexa.ganesh-mcp.workers.dev/auth/github", { redirect: "manual" });
+  assert.equal(start.status, 302);
+  assert.equal(new URL(start.headers.get("location")).searchParams.get("redirect_uri"), "https://worker.test/auth/github/callback");
+  assert.match(start.headers.get("set-cookie"), /__Host-contexa_login=/);
 });

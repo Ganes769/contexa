@@ -18,6 +18,9 @@
 		"enabled": true
 	},
 	"upload_source_maps": true,
+	"vars": {
+		"GITHUB_CALLBACK_URL": "https://contexa-web-alpha.vercel.app/auth/github/callback"
+	},
 	"secrets": {
 		"required": [
 			"GITHUB_APP_ID",
@@ -26,7 +29,9 @@
 			"GITHUB_ALLOWED_REPO",
 			"MCP_API_KEY",
 			"GITHUB_PRIVATE_KEY",
-			"GITHUB_WEBHOOK_SECRET"
+			"GITHUB_WEBHOOK_SECRET",
+			"GITHUB_CLIENT_ID",
+			"GITHUB_CLIENT_SECRET"
 		]
 	},
 	"d1_databases": [

@@ -18,7 +18,7 @@ function client(env: Env) {
   });
 }
 
-type Ctx = { gh: Octokit; owner: string; repo: string };
+type Ctx = { gh: Octokit; owner: string; repo: string; userScoped: boolean };
 
 // Only a GitHub server error permits substituting a webhook snapshot.
 // Authorization failures, missing resources and network errors fail closed.
@@ -45,6 +45,7 @@ async function threadEvidence(env: Env, ctx: Ctx, number: number, kind: "issue" 
   if (details instanceof Error && comments instanceof Error) throw details;
   const needsSnapshot =
     details instanceof Error || comments instanceof Error || reviews instanceof Error;
+  if (ctx.userScoped && needsSnapshot) throw [details, comments, reviews].find((r) => r instanceof Error);
   const thread = needsSnapshot
     ? {
         installationId: Number(env.GITHUB_INSTALLATION_ID),
@@ -213,9 +214,9 @@ export function resolveSubject(env: Env, query: string, repoInput?: string) {
   };
 }
 
-export async function gatherEvidence(env: Env, query: string, repoInput?: string) {
+export async function gatherEvidence(env: Env, query: string, repoInput?: string, userToken?: string) {
   const { owner, repo, subject: q } = resolveSubject(env, query, repoInput);
-  const ctx = { gh: client(env), owner, repo };
+  const ctx = { gh: userToken === undefined ? client(env) : new Octokit({ auth: userToken }), owner, repo, userScoped: userToken !== undefined };
 
   const issueNumber = q.match(/^issue\s*#?\s*(\d+)$/i);
   if (issueNumber) return threadEvidence(env, ctx, Number(issueNumber[1]), "issue");
