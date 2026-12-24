@@ -9,7 +9,7 @@ import {
 	type OAuthHelpers,
 	type TokenExchangeCallbackOptions,
 } from "@cloudflare/workers-oauth-provider";
-import { digest, fetchGitHubUser, randomToken, requestGitHubToken } from "./github-oauth";
+import { digest, fetchGitHubUser, randomToken, requestGitHubToken, webSession } from "./github-oauth";
 
 /** What a signed-in MCP client's requests carry, encrypted in its grant. Never log or return it. */
 export type McpProps = {
@@ -43,7 +43,8 @@ function page(title: string, body: string, status = 200, headers = new Headers()
 	);
 }
 
-function consentPage(details: ConsentDescription, handle: string, headers: Headers) {
+/** `login`: the GitHub account this browser is signed in to on the website, if any. */
+function consentPage(details: ConsentDescription, handle: string, headers: Headers, login?: string) {
 	const name = escape(details.clientName);
 	const origin = details.clientDomain
 		? `Published by <strong>${escape(details.clientDomain)}</strong>.`
@@ -56,11 +57,20 @@ function consentPage(details: ConsentDescription, handle: string, headers: Heade
 		`<h1>Allow ${name} to use Contexa?</h1>
 <p>${origin} Access will be sent to <strong>${escape(details.redirectHost)}</strong>.</p>
 ${loopback}
-<p>Next you sign in with GitHub. ${name} can then read pull requests, issues and file history in the repositories your GitHub account can read.</p>
+${
+	login
+		? `<p>You're signed in to Contexa as <strong>@${escape(login)}</strong>. ${name} can then read pull requests, issues and file history in the repositories that account can read.</p>
+<form method="post">
+<input type="hidden" name="handle" value="${escape(handle)}">
+<button name="decision" value="approve">Allow</button><button name="decision" value="deny">Deny</button>
+<p><button name="decision" value="github">Use a different GitHub account</button></p>
+</form>`
+		: `<p>Next you sign in with GitHub. ${name} can then read pull requests, issues and file history in the repositories your GitHub account can read.</p>
 <form method="post">
 <input type="hidden" name="handle" value="${escape(handle)}">
 <button name="decision" value="approve">Allow and sign in with GitHub</button><button name="decision" value="deny">Deny</button>
-</form>`,
+</form>`
+}`,
 		200,
 		headers,
 	);
@@ -83,17 +93,38 @@ function authorizeHandler(origin: string) {
 					const authRequest = await oauth.parseAuthRequest(request);
 					const details = await oauth.describeConsent(authRequest);
 					const consent = await oauth.beginConsent(authRequest);
-					return consentPage(details, consent.handle, consent.headers);
+					const session = await webSession(request, env);
+					return consentPage(details, consent.handle, consent.headers, session?.login);
 				}
 				if (path === "/authorize" && request.method === "POST") {
 					if (!env.GITHUB_CLIENT_ID || !env.GITHUB_CLIENT_SECRET) return failed("GitHub sign-in isn't configured on this server.", 503);
 					const form = await request.formData();
 					const handle = String(form.get("handle") ?? "");
-					if (form.get("decision") !== "approve") {
+					const decision = form.get("decision");
+					if (decision !== "approve" && decision !== "github") {
 						const denied = await oauth.denyConsent(request, handle);
 						return new Response(null, { status: 302, headers: denied.headers });
 					}
 					const approved = await oauth.approveConsent(request, handle, { scope: [SCOPE] });
+					// Signed in on the website already: connect with that GitHub sign-in, no second trip to GitHub.
+					const session = decision === "approve" ? await webSession(request, env) : null;
+					if (session) {
+						const props: McpProps = {
+							githubId: session.github_id,
+							login: session.login,
+							accessToken: session.access_token,
+							expiresAt: session.expires_at,
+						};
+						const { redirectTo } = await oauth.completeAuthorization({
+							request: approved.request,
+							userId: String(session.github_id),
+							metadata: { login: session.login },
+							scope: approved.request.scope,
+							props,
+						});
+						approved.headers.set("Location", redirectTo);
+						return new Response(null, { status: 302, headers: approved.headers });
+					}
 					const verifier = randomToken();
 					const { state, headers } = await oauth.beginUpstream(approved.request, {
 						data: { verifier },

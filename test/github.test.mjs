@@ -587,3 +587,67 @@ test("MCP requests the website forwards to the Worker's hostname use the public 
   assert.equal(res.status, 200, await res.clone().text());
   assert.match(await res.text(), /Bug report/);
 });
+
+test("signed in on the website, an MCP client connects without a second GitHub sign-in", async () => {
+  const origin = "https://worker.test";
+  const call = (path, options) => worker.dispatchFetch(origin + path, { redirect: "manual", ...options });
+  // Website sign-in.
+  const start = await call("/auth/github");
+  const state = new URL(start.headers.get("location")).searchParams.get("state");
+  routes.set("/login/oauth/access_token", { access_token: "web-token", expires_in: 28800 });
+  routes.set("/user", { id: 7, login: "carol" });
+  const done = await call("/auth/github/callback?code=c&state=" + state, { headers: { cookie: start.headers.get("set-cookie").split(";")[0] } });
+  assert.equal(done.status, 303);
+  const session = done.headers.getSetCookie().find((c) => c.includes("contexa_session=")).split(";")[0];
+  routes.delete("/login/oauth/access_token");
+  routes.delete("/user");
+
+  // MCP client connects in the same browser.
+  const redirectUri = "https://client.test/callback";
+  const { client_id } = await (
+    await call("/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_name: "Claude Code", redirect_uris: [redirectUri], token_endpoint_auth_method: "none" }),
+    })
+  ).json();
+  const verifier = randomBytes(32).toString("base64url");
+  const cookies = new Map([["session", session]]);
+  const consent = await call(
+    "/authorize?" +
+      new URLSearchParams({
+        response_type: "code",
+        client_id,
+        redirect_uri: redirectUri,
+        scope: "contexa:read",
+        code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+        code_challenge_method: "S256",
+        resource: mcp,
+      }),
+    { headers: { cookie: session } },
+  );
+  const html = await consent.text();
+  assert.match(html, /signed in to Contexa as <strong>@carol<\/strong>/);
+  const handle = html.match(/name="handle" value="([^"]+)"/)[1];
+  const approved = await call("/authorize", {
+    method: "POST",
+    headers: { cookie: jar(cookies, consent), "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ handle, decision: "approve" }),
+  });
+  assert.equal(approved.status, 302);
+  const toClient = new URL(approved.headers.get("location"));
+  assert.equal(toClient.origin + toClient.pathname, redirectUri, "straight back to the client, not to GitHub");
+
+  const { access_token } = await (
+    await call("/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", client_id, code: toClient.searchParams.get("code"), redirect_uri: redirectUri, code_verifier: verifier, resource: mcp }),
+    })
+  ).json();
+  routes.set("/issues/2", (request) => {
+    assert.match(request.headers.get("authorization"), /^(bearer|token) web-token$/i);
+    return Response.json(issue);
+  });
+  assert.match(await explain("issue 2", access_token), /Bug report/);
+});

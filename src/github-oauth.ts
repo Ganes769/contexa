@@ -99,6 +99,18 @@ export async function fetchGitHubUser(token: string) {
 	return { id, login };
 }
 
+/** The website sign-in this browser has, if any: its session cookie, looked up in D1. */
+export async function webSession(request: Request, env: Env) {
+	const session = cookie(request, sessionCookie);
+	if (!session) return null;
+	return env.contexa_db
+		.prepare(
+			"SELECT github_id, login, access_token, expires_at FROM github_sessions WHERE session_hash = ? AND expires_at > unixepoch()",
+		)
+		.bind(await digest(session))
+		.first<{ github_id: number; login: string; access_token: string; expires_at: number }>();
+}
+
 async function finishLogin(request: Request, env: Env, callback: URL) {
 	const secure = callback.protocol === "https:";
 	const query = new URL(request.url).searchParams;
