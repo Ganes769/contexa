@@ -2,6 +2,15 @@
 
 An MCP server on Cloudflare Workers that explains the context behind code: why a file exists, what a pull request changed, and the history behind a topic. It reads from GitHub through a GitHub App and returns the evidence to the AI client (Claude, MCP Inspector, etc.), together with instructions for writing an explanation grounded in that evidence.
 
+## Install in Claude Code
+
+```
+/plugin marketplace add Ganes769/contexa
+/plugin install contexa --marketplace Ganes769/contexa
+```
+
+This registers the Contexa MCP server automatically. Run `/mcp`, choose `contexa`, and authenticate with GitHub.
+
 ## Tool: `explain_context`
 
 | Input | Required | Description |

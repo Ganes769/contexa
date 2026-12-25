@@ -1,0 +1,14 @@
+{
+  "name": "contexa",
+  "owner": {
+    "name": "Ganes769"
+  },
+  "description": "Contexa: explains pull requests, issues, files and topics in a GitHub repo, read live from GitHub.",
+  "plugins": [
+    {
+      "name": "contexa",
+      "source": ".",
+      "description": "Explains the context behind code: why a file exists, what a pull request changed, and the history behind a topic, read live from GitHub."
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "contexa": {
+      "type": "http",
+      "url": "https://contexa-web-alpha.vercel.app/mcp"
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "contexa",
+  "version": "0.1.0",
+  "description": "Explains the context behind code: why a file exists, what a pull request changed, and the history behind a topic, read live from GitHub.",
+  "author": {
+    "name": "Ganes769"
+  },
+  "homepage": "https://contexa-web-alpha.vercel.app",
+  "repository": "https://github.com/Ganes769/contexa",
+  "keywords": ["github", "pull-request", "code-review", "mcp"]
+}
