@@ -111,20 +111,33 @@ export async function webSession(request: Request, env: Env) {
 		.first<{ github_id: number; login: string; access_token: string; expires_at: number }>();
 }
 
+function restartLogin(request: Request, callback: URL, code: string) {
+	const start = new URL("/auth/github", callback).href;
+	const message = "This sign-in attempt is no longer active.";
+	if (!request.headers.get("Accept")?.includes("text/html"))
+		return reply({ error: message, code, sign_in_url: start }, 400);
+	return new Response(
+		`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Restart Contexa sign-in</title><main><h1>Sign in again</h1><p>${message}</p>
+<a href="${start}">Start a fresh GitHub sign-in</a></main></html>`,
+		{ status: 400, headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer" } },
+	);
+}
+
 async function finishLogin(request: Request, env: Env, callback: URL) {
 	const secure = callback.protocol === "https:";
 	const query = new URL(request.url).searchParams;
 	const [state, verifier] = (cookie(request, loginCookie) ?? "").split(".");
 	const clear = { "Set-Cookie": setCookie(loginCookie, "", 0, secure) };
+	// A callback from an older tab must never clear the current attempt's cookie.
+	if (!state || !verifier) return restartLogin(request, callback, "no_login_cookie");
+	if (state !== query.get("state")) return restartLogin(request, callback, "state_mismatch");
 	const githubError = query.get("error");
 	if (githubError) {
 		const detail = (query.get("error_description") ?? githubError).slice(0, 200);
 		return reply({ error: "GitHub refused sign-in: " + detail, code: githubError.slice(0, 64) }, 400, clear);
 	}
-	if (!state || !verifier)
-		return reply({ error: "Sign-in cookie missing. Start sign-in again from this site.", code: "no_login_cookie" }, 400, clear);
-	if (state !== query.get("state") || !query.get("code"))
-		return reply({ error: "Sign-in expired or was started in another tab. Start again.", code: "state_mismatch" }, 400, clear);
+	if (!query.get("code")) return restartLogin(request, callback, "state_mismatch");
 
 	const token = await requestGitHubToken(env, {
 		code: query.get("code")!,
@@ -187,6 +200,7 @@ export async function handleWebRequest(request: Request, env: Env) {
 		const verifier = randomToken();
 		const params = new URLSearchParams({
 			client_id: env.GITHUB_CLIENT_ID,
+			prompt: "select_account",
 			redirect_uri: callback.href,
 			state,
 			code_challenge: await digest(verifier),
@@ -199,19 +213,22 @@ export async function handleWebRequest(request: Request, env: Env) {
 	}
 
 	const session = cookie(request, sessionCookie);
-	if (!session) return reply({ error: "Sign in with GitHub." }, 401);
-	const hash = await digest(session);
 	if (path === "/auth/logout") {
 		if (request.headers.get("Origin") !== callback.origin)
 			return reply({ error: "Invalid origin." }, 403);
-		await env.contexa_db
-			.prepare("DELETE FROM github_sessions WHERE session_hash = ?")
-			.bind(hash)
-			.run();
-		return reply({ signedOut: true }, 200, {
-			"Set-Cookie": setCookie(sessionCookie, "", 0, secure),
-		});
+		if (session) {
+			await env.contexa_db
+				.prepare("DELETE FROM github_sessions WHERE session_hash = ?")
+				.bind(await digest(session))
+				.run();
+		}
+		const response = reply({ signedOut: true });
+		response.headers.append("Set-Cookie", setCookie(sessionCookie, "", 0, secure));
+		response.headers.append("Set-Cookie", setCookie(loginCookie, "", 0, secure));
+		return response;
 	}
+	if (!session) return reply({ error: "Sign in with GitHub." }, 401);
+	const hash = await digest(session);
 	const row = await env.contexa_db
 		.prepare(
 			"SELECT github_id, login, access_token FROM github_sessions WHERE session_hash = ? AND expires_at > unixepoch()",

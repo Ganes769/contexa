@@ -406,11 +406,15 @@ test("GitHub browser sign-in binds the callback and scopes evidence to the user"
   const authorize = new URL(start.headers.get("location"));
   assert.equal(authorize.origin, "https://github.com");
   assert.equal(authorize.searchParams.get("redirect_uri"), origin + "/auth/github/callback");
+  assert.equal(authorize.searchParams.get("prompt"), "select_account");
   const login = start.headers.get("set-cookie").split(";")[0];
   const callback = "/auth/github/callback?code=temporary&state=";
   const state = authorize.searchParams.get("state");
   assert.equal((await call(callback + state)).status, 400);
-  assert.equal((await call(callback + "wrong", { headers: { cookie: login } })).status, 400);
+  const stale = await call(callback + "wrong", { headers: { cookie: login, Accept: "text/html" } });
+  assert.equal(stale.status, 400);
+  assert.equal(stale.headers.has("set-cookie"), false);
+  assert.match(await stale.text(), /href="https:\/\/worker.test\/auth\/github"/);
   routes.set("/login/oauth/access_token", async (request) => {
     const params = new URLSearchParams(await request.text());
     const challenge = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(params.get("code_verifier")));
@@ -434,7 +438,13 @@ test("GitHub browser sign-in binds the callback and scopes evidence to the user"
   assert.equal((await (await call("/api/context?query=issue%202", { headers })).json()).title, issue.title);
   routes.set("/issues/2", 404);
   assert.equal((await call("/api/context?query=issue%202", { headers })).status, 404);
-  assert.equal((await call("/auth/logout", { method: "POST", headers: { ...headers, Origin: origin } })).status, 200);
+  for (const cookie of [session, login, ""]) {
+    const logout = await call("/auth/logout", { method: "POST", headers: { cookie, Origin: origin } });
+    assert.equal(logout.status, 200);
+    const cleared = logout.headers.getSetCookie();
+    for (const name of ["contexa_login", "contexa_session"])
+      assert.ok(cleared.some(value => value.startsWith("__Host-" + name + "=;") && value.includes("Max-Age=0")));
+  }
   assert.equal((await call("/auth/session", { headers })).status, 401);
 });
 
