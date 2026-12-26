@@ -115,7 +115,7 @@ GITHUB_CLIENT_ID="your-client-id"
 GITHUB_CLIENT_SECRET="your-client-secret"
 ```
 
-Apply the local migrations with `npx wrangler d1 migrations apply contexa-db --local`, then run `npm run dev -- --local`. In the web app’s folder, run `npm run dev` too, open <http://localhost:5173> and choose **Sign in**. After GitHub redirects back, the Worker sends you to the web app, which shows your GitHub avatar and login. `GET /auth/session` returns the signed-in user’s ID and login as JSON for the web app to read.
+Apply the local migrations with `npx wrangler d1 migrations apply contexa-db --local`, then run `npm run dev -- --local`. In the web app’s folder, run `npm run dev` too, open <http://localhost:5173> and choose **Sign in**. After GitHub redirects back, the Worker sends you to the web app’s `/dashboard`. `GET /auth/session` returns the signed-in user’s ID and login as JSON for the web app to read, and `GET /api/dashboard` returns their repositories, recent pull requests and issues, and connected AI apps.
 
 A same-origin web app can link its sign-in button to `/auth/github`, call `GET /api/context?repo=owner/repo&query=PR%2012` with its session cookie, and sign out with `POST /auth/logout`. For a separate frontend dev server, proxy these routes through the Worker origin or serve the frontend on the same origin. The Worker stores the user token in D1 and sends the browser an HTTP-only session cookie. Repository reads use the signed-in user’s GitHub permissions. Sessions expire after eight hours or when the token expires, whichever comes first.
 

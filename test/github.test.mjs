@@ -660,4 +660,40 @@ test("signed in on the website, an MCP client connects without a second GitHub s
     return Response.json(issue);
   });
   assert.match(await explain("issue 2", access_token), /Bug report/);
+
+  // The website dashboard shows that client next to the user's repositories and recent activity.
+  const dashboard = () => call("/api/dashboard", { headers: { cookie: session } });
+  assert.equal((await call("/api/dashboard")).status, 401);
+  assert.equal((await call("/api/dashboard", { method: "POST", headers: { cookie: session } })).status, 405);
+  const repo = (name, pushed_at) => ({
+    full_name: "demo/" + name, html_url: "https://github.com/demo/" + name, private: true, language: "TypeScript", open_issues_count: 2, pushed_at,
+  });
+  routes.set("/user/installations", (request) => {
+    assert.match(request.headers.get("authorization"), /^(bearer|token) web-token$/i);
+    return Response.json({ total_count: 1, installations: [{ id: 17, html_url: "https://github.com/settings/installations/17" }] });
+  });
+  routes.set("/user/installations/17/repositories", {
+    total_count: 3,
+    repositories: [repo("no-issues", "2026-09-01T00:00:00Z"), repo("project", "2026-10-01T00:00:00Z"), repo("broken", "2026-08-01T00:00:00Z")],
+  });
+  routes.set("/issues", [issue, { ...pr, updated_at: later, pull_request: { merged_at: later } }]);
+  routes.set("/repos/demo/no-issues/issues", 410);
+  routes.set("/repos/demo/broken/issues", 403);
+  const res = await dashboard();
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  const text = await res.text();
+  assert.doesNotMatch(text, /web-token/);
+  const data = JSON.parse(text);
+  assert.deepEqual(data.repositories.items.map((r) => r.name), ["demo/project", "demo/no-issues", "demo/broken"]);
+  assert.equal(data.repositories.total, 3);
+  assert.deepEqual(data.activity.items.map((a) => [a.kind, a.number, a.state]), [["pull_request", 3, "merged"], ["issue", 2, "open"]]);
+  assert.deepEqual(data.activity.unavailable, ["demo/broken"]);
+  assert.deepEqual(data.clients.map((c) => c.name), ["Claude Code"]);
+  assert.ok(Math.abs(data.clients[0].connected_at - Date.now() / 1000) < 60, "connected_at is in Unix seconds");
+
+  routes.set("/user/installations", 401);
+  assert.equal((await dashboard()).status, 401);
+  routes.set("/user/installations", 403);
+  assert.equal((await dashboard()).status, 502);
 });

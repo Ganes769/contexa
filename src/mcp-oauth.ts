@@ -5,8 +5,10 @@ import {
 	OAuthError,
 	OAuthProvider,
 	authorizationErrorRedirect,
+	getOAuthApi,
 	type ConsentDescription,
 	type OAuthHelpers,
+	type OAuthProviderOptions,
 	type TokenExchangeCallbackOptions,
 } from "@cloudflare/workers-oauth-provider";
 import { digest, fetchGitHubUser, randomToken, requestGitHubToken, webSession } from "./github-oauth";
@@ -224,26 +226,47 @@ async function refreshGitHub({ grantType, props, env }: TokenExchangeCallbackOpt
 
 const providers = new Map<string, OAuthProvider<Env>>();
 
+function optionsFor(resource: string, apiHandler: ApiHandler): OAuthProviderOptions<Env> {
+	const origin = new URL(resource).origin;
+	return {
+		apiRoute: "/mcp",
+		apiHandler: { fetch: apiHandler },
+		defaultHandler: authorizeHandler(origin),
+		authorizeEndpoint: "/authorize",
+		tokenEndpoint: "/oauth/token",
+		clientRegistrationEndpoint: "/oauth/register",
+		scopesSupported: [SCOPE],
+		requiredScopes: [SCOPE],
+		resourceMetadata: { resource, authorization_servers: [origin], resource_name: "Contexa" },
+		accessTokenTTL: ACCESS_TTL,
+		tokenExchangeCallback: refreshGitHub,
+	};
+}
+
 function providerFor(resource: string, apiHandler: ApiHandler) {
 	let provider = providers.get(resource);
 	if (!provider) {
-		const origin = new URL(resource).origin;
-		provider = new OAuthProvider<Env>({
-			apiRoute: "/mcp",
-			apiHandler: { fetch: apiHandler },
-			defaultHandler: authorizeHandler(origin),
-			authorizeEndpoint: "/authorize",
-			tokenEndpoint: "/oauth/token",
-			clientRegistrationEndpoint: "/oauth/register",
-			scopesSupported: [SCOPE],
-			requiredScopes: [SCOPE],
-			resourceMetadata: { resource, authorization_servers: [origin], resource_name: "Contexa" },
-			accessTokenTTL: ACCESS_TTL,
-			tokenExchangeCallback: refreshGitHub,
-		});
+		provider = new OAuthProvider<Env>(optionsFor(resource, apiHandler));
 		providers.set(resource, provider);
 	}
 	return provider;
+}
+
+/** AI apps this GitHub user has connected over MCP, newest first, one entry per app name. */
+export async function connectedClients(env: Env, userId: string) {
+	// Only the stored grants are read here, so the API handler is never called.
+	const oauth = getOAuthApi(optionsFor(env.MCP_URL, async () => new Response(null, { status: 404 })), env);
+	const { items } = await oauth.listUserGrants(userId, { limit: 50 });
+	const clients = await Promise.all(
+		items
+			.sort((a, b) => b.createdAt - a.createdAt)
+			.slice(0, 20)
+			.map(async ({ clientId, createdAt }) => {
+				const client = await oauth.lookupClient(clientId).catch(() => null);
+				return { name: client?.clientName ?? "Unnamed app", connected_at: createdAt };
+			}),
+	);
+	return clients.filter((client, i) => clients.findIndex((other) => other.name === client.name) === i);
 }
 
 type ApiHandler = (request: Request, env: Env, ctx: ExecutionContext) => Promise<Response>;

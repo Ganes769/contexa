@@ -2,7 +2,7 @@ import { gatherEvidence } from "./github";
 
 const localCallback = "http://localhost:8787/auth/github/callback";
 // The web app's Vite dev server. Cookies ignore the port, so it sees the session set here.
-const localWebApp = "http://localhost:5173/";
+const localWebApp = "http://localhost:5173";
 const loginCookie = "contexa_login";
 const sessionCookie = "contexa_session";
 const encoder = new TextEncoder();
@@ -35,7 +35,7 @@ function setCookie(name: string, value: string, age: number, secure: boolean) {
 	return `${secure ? "__Host-" : ""}${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure ? "; Secure" : ""}`;
 }
 
-function reply(body: unknown, status = 200, headers?: HeadersInit) {
+export function reply(body: unknown, status = 200, headers?: HeadersInit) {
 	const response = Response.json(body, { status, headers });
 	response.headers.set("Cache-Control", "no-store");
 	response.headers.set("Referrer-Policy", "no-referrer");
@@ -169,9 +169,9 @@ async function finishLogin(request: Request, env: Env, callback: URL) {
 	]);
 	const home =
 		callback.href === localCallback
-			? localWebApp
+			? localWebApp + "/dashboard"
 			: callback.origin === "https://contexa-web-alpha.vercel.app"
-				? callback.origin + "/"
+				? callback.origin + "/dashboard"
 				: "/auth/session";
 	const response = reply(null, 303, { ...clear, Location: home });
 	response.headers.append("Set-Cookie", setCookie(sessionCookie, session, age, secure));

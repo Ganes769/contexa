@@ -2,6 +2,7 @@ import { handleWebRequest } from "./github-oauth";
 import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { handleGitHubWebhook } from "./connectors/github/webhook";
+import { handleDashboard } from "./dashboard";
 import { handleMcp, type McpProps } from "./mcp-oauth";
 import { registerExplainContext } from "./tools/explainContext";
 
@@ -38,6 +39,7 @@ export default {
     if (["/auth/github", "/auth/github/callback", "/auth/session", "/auth/logout", "/api/context"].includes(path)) {
       return handleWebRequest(request, env);
     }
+    if (path === "/api/dashboard") return handleDashboard(request, env);
     if (path === "/webhooks/github") {
       return handleGitHubWebhook(request, env);
     }
