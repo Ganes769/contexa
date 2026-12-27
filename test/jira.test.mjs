@@ -92,6 +92,13 @@ const worker = new Miniflare({
             if (url.pathname === "/user") return Response.json({ id: 7, login: "alice" });
             if (url.pathname === "/search/issues")
               return Response.json({ total_count: 1, items: [{ number: 5, title: "ABC-1: Jira", state: "open", html_url: "https://github.com/demo/project/pull/5" }] });
+            if (url.pathname === "/user/repos") return Response.json([{ full_name: "demo/shop" }, { full_name: "other/repo" }]);
+            if (url.pathname === "/repos/demo/project/branches") return Response.json([{ name: "main" }, { name: "abc-10-unrelated" }]);
+            if (url.pathname === "/repos/demo/shop/branches") return Response.json([{ name: "feature/abc-01-retries" }]);
+            if (url.pathname === "/repos/demo/shop/pulls") return Response.json([]);
+            if (url.pathname === "/repos/demo/shop") return Response.json({ default_branch: "main" });
+            if (url.pathname.startsWith("/repos/demo/shop/compare/"))
+              return Response.json({ commits: [{ sha: "abcdef123", commit: { message: "Add retry" } }], files: [{ filename: "retry.ts", status: "added" }] });
             if (url.pathname === "/search/commits") return Response.json({ total_count: 0, items: [] });
             return new Response("Unexpected request " + url, { status: 500 });
           },
@@ -234,4 +241,16 @@ test("disconnect requires the site's origin and deletes the link", async () => {
   assert.ok(await link());
   assert.equal((await call("/auth/jira/disconnect", { method: "POST", headers: { Origin: origin } })).status, 200);
   assert.equal(await link(), null);
+});
+
+test("a zero-padded key with its title finds the ticket and branches in other repositories", async () => {
+  await connect();
+  const result = await (await call("/api/context?query=" + encodeURIComponent("ABC-01 Decide how to handle retries"))).json();
+  assert.equal(result.key, "ABC-1");
+  assert.equal(result.jira.key, "ABC-1");
+  assert.deepEqual(result.github.branches.searched, ["demo/project", "demo/shop"]);
+  const [branch] = result.github.branches.matches;
+  assert.equal(branch.branch, "feature/abc-01-retries");
+  assert.deepEqual(branch.changed_files, [{ path: "retry.ts", status: "added" }]);
+  assert.equal(result.github.branches.matches.length, 1);
 });

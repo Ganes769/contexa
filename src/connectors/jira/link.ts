@@ -1,4 +1,5 @@
 import type { Octokit } from "@octokit/rest";
+import { findBranches } from "./branches";
 import { getJiraIssue, listJiraProjects, searchJira, textJql } from "./jira-api";
 import { jiraConfigured, jiraConnection, jiraConnectUrl, JiraError, type JiraConnection } from "./jira-oauth";
 
@@ -7,21 +8,31 @@ const MAX_LINKED = 3;
 
 const cut = (text: string | null | undefined, max: number) => (text ?? "").slice(0, max);
 
-/** An issue key (`ABC-123`, `jira abc-123`) or a Jira link; null for anything else. */
+/** Jira keys have no leading zeros, but people write `PAY-01`. */
+const canonical = (key: string) => key.toUpperCase().replace(/-0+(?=\d)/, "-");
+
+/**
+ * An issue key (`ABC-123`, `ABC-123 Title of the ticket`, `jira abc-123`) or a Jira link;
+ * null for anything else. `written` is the key as typed, when that differs.
+ */
 export function parseJiraQuery(query: string) {
 	const q = query.trim();
 	const link = q.match(/^(https:\/\/[\w-]+\.atlassian\.net)\/\S*?(?:\/browse\/|[?&]selectedIssue=)([A-Za-z][A-Za-z0-9_]+-\d+)/);
-	if (link) return { key: link[2].toUpperCase(), site: link[1] };
-	const prefixed = q.match(/^jira[\s:]+([A-Za-z][A-Za-z0-9_]+-\d+)$/i);
-	const key = prefixed?.[1] ?? q.match(/^[A-Z][A-Z0-9_]+-\d+$/)?.[0];
-	return key ? { key: key.toUpperCase(), site: undefined } : null;
+	const prefixed = q.match(/^jira[\s:]+([A-Za-z][A-Za-z0-9_]+-\d+)(?![\w.-])/i);
+	// A bare key must be uppercase. UTF-8, SHA-256 and the like are topics.
+	const bare = q.match(/^(?!(?:UTF|SHA|ISO|RFC)-)[A-Z][A-Z0-9_]+-\d+(?=$|[\s:])/);
+	const found = link?.[2] ?? prefixed?.[1] ?? bare?.[0];
+	if (!found) return null;
+	const written = found.toUpperCase();
+	const key = canonical(written);
+	return { key, site: link?.[1], ...(written !== key && { written }) };
 }
 
 /** Every distinct string shaped like an issue key, in order of appearance. */
 function candidateKeys(texts: unknown[]) {
 	// Case-insensitive because branch names are often lowercase; checked against real projects later.
 	const found = texts.flatMap((t) => (typeof t === "string" ? (t.match(/\b[A-Za-z][A-Za-z0-9_]{1,9}-\d+\b/g) ?? []) : []));
-	return [...new Set(found.map((k) => k.toUpperCase()))];
+	return [...new Set(found.map(canonical))];
 }
 
 /** The text of a piece of GitHub evidence where people write issue keys. */
@@ -77,17 +88,24 @@ export async function jiraForEvidence(env: Env, githubId: number, evidence: unkn
 }
 
 /**
- * A Jira issue with the pull requests, issues and commits on GitHub that mention it, in
- * `scope` (`repo:owner/name` or `user:owner`).
+ * A Jira issue with the branches named after it and the pull requests, issues and commits
+ * that mention it. Without a named repository, looks across the owner's repositories.
  */
 export async function jiraIssueEvidence(
 	env: Env,
 	gh: Octokit,
 	githubId: number,
-	subject: { key: string; site?: string },
-	scope: string,
+	subject: { key: string; site?: string; written?: string },
+	{ owner, repo, named }: { owner: string; repo: string; named: boolean },
 ) {
-	const { key } = subject;
+	const { key, written } = subject;
+	const spellings = written ? [key, written] : [key];
+	const scope = named ? `repo:${owner}/${repo}` : `user:${owner}`;
+	/** One search per spelling of the key, without duplicate results. */
+	const each = async <T extends { url: string }>(find: (term: string) => Promise<T[]>) => {
+		const all = (await Promise.all(spellings.map(find))).flat();
+		return [...new Map(all.map((item) => [item.url, item])).values()];
+	};
 	async function jiraSide() {
 		const jira = await jiraConnection(env, githubId);
 		if (!jira) return { connected: false, connect_url: jiraConnectUrl(env) };
@@ -95,9 +113,9 @@ export async function jiraIssueEvidence(
 			throw new JiraError(`That link is for ${subject.site}, but you connected ${jira.siteUrl}.`);
 		return getJiraIssue(jira, key);
 	}
-	const search = (kind: "pr" | "issue") =>
+	const search = (kind: "pr" | "issue", term: string) =>
 		gh.rest.search
-			.issuesAndPullRequests({ q: `"${key}" ${scope} is:${kind}`, per_page: 20 })
+			.issuesAndPullRequests({ q: `"${term}" ${scope} is:${kind}`, per_page: 20 })
 			.then(({ data }) =>
 				data.items.map((item) => ({
 					number: item.number,
@@ -108,11 +126,8 @@ export async function jiraIssueEvidence(
 					description: cut(item.body, 1500),
 				})),
 			);
-	const [jira, pulls, issues, commits] = await Promise.allSettled([
-		jiraSide(),
-		search("pr"),
-		search("issue"),
-		gh.rest.search.commits({ q: `"${key}" ${scope}`, per_page: 20 }).then(({ data }) =>
+	const commitsFor = (term: string) =>
+		gh.rest.search.commits({ q: `"${term}" ${scope}`, per_page: 20 }).then(({ data }) =>
 			data.items.map((c) => ({
 				sha: c.sha.slice(0, 7),
 				repo: c.repository.full_name,
@@ -120,7 +135,13 @@ export async function jiraIssueEvidence(
 				message: cut(c.commit.message, 500),
 				date: c.commit.author?.date,
 			})),
-		),
+		);
+	const [jira, branches, pulls, issues, commits] = await Promise.allSettled([
+		jiraSide(),
+		findBranches(gh, key, owner, repo, !named),
+		each((term) => search("pr", term)),
+		each((term) => search("issue", term)),
+		each(commitsFor),
 	]);
 	const found = <T>(result: PromiseSettledResult<T>) =>
 		result.status === "fulfilled" ? result.value : { error: "Could not search GitHub." };
@@ -129,6 +150,6 @@ export async function jiraIssueEvidence(
 		kind: "jira_issue",
 		key,
 		jira: jira.status === "fulfilled" ? jira.value : { error: (jira.reason as Error).message },
-		github: { searched: scope, pull_requests: found(pulls), issues: found(issues), commits: found(commits) },
+		github: { searched: scope, branches: found(branches), pull_requests: found(pulls), issues: found(issues), commits: found(commits) },
 	};
 }

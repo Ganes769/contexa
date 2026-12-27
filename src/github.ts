@@ -223,9 +223,7 @@ export async function gatherEvidence(env: Env, query: string, repoInput?: string
 
   const jiraSubject = githubId === undefined ? null : parseJiraQuery(q);
   if (jiraSubject) {
-    // Without a named repository, look across everything the default owner has.
-    const scope = repoInput?.trim() ? `repo:${owner}/${repo}` : `user:${owner}`;
-    return jiraIssueEvidence(env, ctx.gh, githubId!, jiraSubject, scope);
+    return jiraIssueEvidence(env, ctx.gh, githubId!, jiraSubject, { owner, repo, named: Boolean(repoInput?.trim()) });
   }
 
   const evidence = await githubEvidence(env, ctx, q);
