@@ -32,7 +32,7 @@ It can read any repository the GitHub App installation can access, plus public r
 
 Each user links their own Jira Cloud account to their GitHub sign-in. Reads use that user's Jira and GitHub permissions, live; nothing from Jira is copied into D1 except the link and its tokens (`jira_links`).
 
-- **A Jira key or issue URL** (`ABC-123`) in `explain_context`: every field including custom fields, comments, change history, work logs, issue and remote links, plus the GitHub pull requests, issues and commits that mention the key. It searches all of `GITHUB_ALLOWED_OWNER`'s repositories unless `repo` is given.
+- **A Jira key or issue URL** (`ABC-123`) in `explain_context`: every field including custom fields, comments, change history, work logs, issue and remote links, plus the GitHub branches named after the key (with their PRs and unmerged changes) and the pull requests, issues and commits that mention it. `PAY-01` is read as `PAY-1`. Unless `repo` is given, it searches `GITHUB_ALLOWED_OWNER`'s repositories, checking branch names in the default repository and up to 9 other recently pushed ones.
 - **A PR, issue, file or topic:** the Jira issues whose keys appear in the branch, title, description, commit messages or comments are attached.
 - **`search_jira`:** issues by JQL or text, or all projects, one page at a time.
 

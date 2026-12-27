@@ -37,7 +37,7 @@ export function registerExplainContext(server: McpServer, env: Env, userToken: s
           .string()
           .trim()
           .min(1)
-          .describe("A PR number (e.g. 12 or PR 12), an issue (issue 12), a GitHub issue or PR URL, a Jira key (ABC-123) or Jira issue URL, a file path (e.g. src/index.ts), or a topic"),
+          .describe("A PR number (e.g. 12 or PR 12), an issue (issue 12), a GitHub issue or PR URL, a Jira key (ABC-123, optionally followed by the ticket title) or Jira issue URL, a file path (e.g. src/index.ts), or a topic"),
         repo: z
           .string()
           .optional()
