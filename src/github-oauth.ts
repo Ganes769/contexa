@@ -1,3 +1,4 @@
+import { JiraError } from "./connectors/jira/jira-oauth";
 import { gatherEvidence } from "./github";
 
 const localCallback = "http://localhost:8787/auth/github/callback";
@@ -22,7 +23,7 @@ export async function digest(value: string) {
 	return encode(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(value))));
 }
 
-function cookie(request: Request, name: string) {
+export function cookie(request: Request, name: string) {
 	if (new URL(request.url).protocol === "https:") name = "__Host-" + name;
 	return request.headers
 		.get("Cookie")
@@ -31,7 +32,7 @@ function cookie(request: Request, name: string) {
 		?.slice(name.length + 1);
 }
 
-function setCookie(name: string, value: string, age: number, secure: boolean) {
+export function setCookie(name: string, value: string, age: number, secure: boolean) {
 	return `${secure ? "__Host-" : ""}${name}=${value}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${age}${secure ? "; Secure" : ""}`;
 }
 
@@ -246,10 +247,12 @@ export async function handleWebRequest(request: Request, env: Env) {
 				query,
 				url.searchParams.get("repo") ?? undefined,
 				row.access_token,
+				row.github_id,
 			),
 		);
 	} catch (error) {
 		const status = (error as { status?: number }).status;
+		if (error instanceof JiraError) return reply({ error: error.message }, error.status ?? 400);
 		if (error instanceof Error && error.message.startsWith("Invalid repo"))
 			return reply({ error: error.message }, 400);
 		return reply(

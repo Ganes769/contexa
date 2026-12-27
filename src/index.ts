@@ -3,19 +3,23 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { createMcpHandler } from "agents/mcp/server";
 import { handleGitHubWebhook } from "./connectors/github/webhook";
 import { handleDashboard } from "./dashboard";
+import { handleJiraAuth } from "./connectors/jira/jira-oauth";
 import { handleMcp, type McpProps } from "./mcp-oauth";
+import { handleRepository } from "./repository";
 import { registerExplainContext } from "./tools/explainContext";
+import { registerSearchJira } from "./tools/searchJira";
 
-function createServer(env: Env, userToken: string) {
+function createServer(env: Env, { accessToken, githubId }: McpProps) {
   const server = new McpServer({ name: "contexa", version: "1.0" });
-  registerExplainContext(server, env, userToken);
+  registerExplainContext(server, env, accessToken, githubId);
+  registerSearchJira(server, env, githubId);
   return server;
 }
 
-// Reached only with a valid Contexa OAuth token; ctx.props holds the user's GitHub token.
+// Reached only with a valid Contexa OAuth token; ctx.props holds the user's GitHub identity and token.
 function signedInMcp(request: Request, env: Env, ctx: ExecutionContext) {
-  const { accessToken } = ctx.props as McpProps;
-  return createMcpHandler(() => createServer(env, accessToken))(request, env, ctx);
+  const props = ctx.props as McpProps;
+  return createMcpHandler(() => createServer(env, props))(request, env, ctx);
 }
 
 export default {
@@ -39,7 +43,11 @@ export default {
     if (["/auth/github", "/auth/github/callback", "/auth/session", "/auth/logout", "/api/context"].includes(path)) {
       return handleWebRequest(request, env);
     }
+    if (["/auth/jira", "/auth/jira/callback", "/auth/jira/status", "/auth/jira/disconnect"].includes(path)) {
+      return handleJiraAuth(request, env);
+    }
     if (path === "/api/dashboard") return handleDashboard(request, env);
+    if (path === "/api/repository") return handleRepository(request, env);
     if (path === "/webhooks/github") {
       return handleGitHubWebhook(request, env);
     }

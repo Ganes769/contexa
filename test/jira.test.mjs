@@ -1,0 +1,237 @@
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { after, before, test } from "node:test";
+import { Miniflare, Response } from "miniflare";
+import { unstable_readConfig, unstable_splitSqlQuery } from "wrangler";
+
+const origin = "https://worker.test";
+const config = unstable_readConfig({});
+const tokenRequests = [];
+let refreshFails = false;
+
+const doc = (text) => ({ type: "doc", content: [{ type: "paragraph", content: [{ type: "text", text }] }] });
+const issue = {
+  key: "ABC-1",
+  names: { customfield_10010: "Acceptance criteria", status: "Status" },
+  fields: {
+    summary: "Add Jira",
+    status: { self: "x", name: "In Progress", id: "3" },
+    customfield_10010: doc("Must link pull requests"),
+    customfield_10011: null,
+    issuelinks: [{ type: { name: "Blocks", outward: "blocks" }, outwardIssue: { key: "ABC-2", fields: { summary: "Next" } } }],
+  },
+};
+
+async function atlassian(request) {
+  const url = new URL(request.url);
+  if (url.hostname === "auth.atlassian.com") {
+    const body = await request.json();
+    tokenRequests.push(body);
+    if (body.grant_type === "refresh_token" && refreshFails)
+      return Response.json({ error: "invalid_grant" }, { status: 403 });
+    const n = tokenRequests.length;
+    return Response.json({ access_token: "jira-" + n, refresh_token: "refresh-" + n, expires_in: 3600 });
+  }
+  const path = url.pathname;
+  if (path === "/oauth/token/accessible-resources")
+    return Response.json([{ id: "cloud-1", url: "https://demo.atlassian.net", name: "demo", scopes: ["read:jira-work"] }]);
+  const api = path.replace("/ex/jira/cloud-1/rest/api/3", "");
+  if (api === "/issue/ABC-1") return Response.json(issue);
+  if (api === "/issue/ABC-1/comment") {
+    // Two pages, to check pagination.
+    const startAt = Number(url.searchParams.get("startAt"));
+    return Response.json({ total: 2, comments: [{ author: { displayName: "Bob" }, body: doc("comment " + startAt) }] });
+  }
+  if (api === "/issue/ABC-1/changelog")
+    return Response.json({ total: 1, values: [{ author: { displayName: "Bob" }, items: [{ field: "status", fromString: "To Do", toString: "In Progress" }] }] });
+  if (api === "/issue/ABC-1/worklog") return Response.json({ total: 0, worklogs: [] });
+  if (api === "/issue/ABC-1/remotelink") return Response.json({}, { status: 403 });
+  if (api === "/search/jql") {
+    const next = url.searchParams.get("nextPageToken");
+    return Response.json({ issues: [{ key: next ? "ABC-2" : "ABC-1", fields: { summary: "Listed" } }], ...(!next && { nextPageToken: "page-2" }) });
+  }
+  return new Response("Unexpected Jira request " + path, { status: 500 });
+}
+
+const worker = new Miniflare({
+  logRequests: false,
+  workers: [
+    {
+      config: {
+        name: "contexa-jira-test",
+        compatibilityDate: config.compatibility_date,
+        compatibilityFlags: config.compatibility_flags,
+        manifest: {
+          mainModule: "index.js",
+          modules: { "index.js": { type: "esm", contents: readFileSync(".wrangler/test-worker/index.js", "utf8") } },
+        },
+        env: {
+          contexa_db: { type: "d1", id: "jira-test-db" },
+          OAUTH_KV: { type: "kv", id: "jira-oauth-kv" },
+          ...Object.fromEntries(
+            Object.entries({
+              MCP_URL: origin + "/mcp",
+              GITHUB_CALLBACK_URL: origin + "/auth/github/callback",
+              GITHUB_ALLOWED_OWNER: "demo",
+              GITHUB_ALLOWED_REPO: "project",
+              GITHUB_CLIENT_ID: "gh-client",
+              GITHUB_CLIENT_SECRET: "gh-secret",
+              JIRA_CLIENT_ID: "jira-client",
+              JIRA_CLIENT_SECRET: "jira-secret",
+            }).map(([name, value]) => [name, { type: "text", value }]),
+          ),
+        },
+      },
+      dev: {
+        outboundService: {
+          type: "fetcher",
+          async handler(request) {
+            const url = new URL(request.url);
+            if (url.hostname.endsWith("atlassian.com")) return atlassian(request);
+            if (url.pathname === "/login/oauth/access_token") return Response.json({ access_token: "gh-token" });
+            if (url.pathname === "/user") return Response.json({ id: 7, login: "alice" });
+            if (url.pathname === "/search/issues")
+              return Response.json({ total_count: 1, items: [{ number: 5, title: "ABC-1: Jira", state: "open", html_url: "https://github.com/demo/project/pull/5" }] });
+            if (url.pathname === "/search/commits") return Response.json({ total_count: 0, items: [] });
+            return new Response("Unexpected request " + url, { status: 500 });
+          },
+        },
+      },
+    },
+  ],
+});
+
+let db;
+let session;
+const call = (path, options = {}) =>
+  worker.dispatchFetch(origin + path, { redirect: "manual", ...options, headers: { cookie: session ?? "", ...options.headers } });
+const cookiesOf = (res) => res.headers.getSetCookie().map((c) => c.split(";")[0]);
+const link = () => db.prepare("SELECT * FROM jira_links WHERE github_id = 7").first();
+
+before(async () => {
+  db = await worker.getD1Database("contexa_db");
+  for (const file of readdirSync("migrations").filter((f) => f.endsWith(".sql")).sort()) {
+    const sql = readFileSync("migrations/" + file, "utf8");
+    await db.batch(unstable_splitSqlQuery(sql).map((statement) => db.prepare(statement)));
+  }
+  const start = await call("/auth/github");
+  const state = new URL(start.headers.get("location")).searchParams.get("state");
+  const back = await call("/auth/github/callback?code=c&state=" + state, { headers: { cookie: cookiesOf(start).join("; ") } });
+  session = cookiesOf(back).find((c) => c.startsWith("__Host-contexa_session="));
+});
+after(() => worker.dispose());
+
+async function connect() {
+  const start = await call("/auth/jira");
+  const authorize = new URL(start.headers.get("location"));
+  const cookie = [session, ...cookiesOf(start)].join("; ");
+  const back = await call("/auth/jira/callback?code=j&state=" + authorize.searchParams.get("state"), { headers: { cookie } });
+  return { authorize, cookie, back };
+}
+
+async function mcp(name, args) {
+  const redirectUri = "https://client.test/callback";
+  const { client_id } = await (
+    await call("/oauth/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ client_name: "Test", redirect_uris: [redirectUri], token_endpoint_auth_method: "none" }),
+    })
+  ).json();
+  const { createHash } = await import("node:crypto");
+  const verifier = "v".repeat(43);
+  const consent = await call(
+    "/authorize?" +
+      new URLSearchParams({
+        response_type: "code",
+        client_id,
+        redirect_uri: redirectUri,
+        scope: "contexa:read",
+        code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+        code_challenge_method: "S256",
+        resource: origin + "/mcp",
+      }),
+  );
+  const handle = (await consent.text()).match(/name="handle" value="([^"]+)"/)[1];
+  const approved = await call("/authorize", {
+    method: "POST",
+    headers: { cookie: [session, ...cookiesOf(consent)].join("; "), "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ handle, decision: "approve" }),
+  });
+  const code = new URL(approved.headers.get("location")).searchParams.get("code");
+  const { access_token } = await (
+    await call("/oauth/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ grant_type: "authorization_code", client_id, code, redirect_uri: redirectUri, code_verifier: verifier, resource: origin + "/mcp" }),
+    })
+  ).json();
+  const res = await call("/mcp", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + access_token, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }),
+  });
+  const body = await res.text();
+  const response = JSON.parse(body.match(/^data: (.+)$/m)?.[1] ?? body);
+  assert.ok(response.result, body);
+  return response.result.content[0].text;
+}
+
+test("Jira sign-in needs a GitHub session and a matching state", async () => {
+  const anonymous = await call("/auth/jira", { headers: { cookie: "" } });
+  assert.equal(anonymous.headers.get("location"), origin + "/auth/github");
+  const start = await call("/auth/jira");
+  const forged = await call("/auth/jira/callback?code=j&state=forged", { headers: { cookie: [session, ...cookiesOf(start)].join("; ") } });
+  assert.equal(forged.status, 400);
+  assert.equal(await link(), null);
+  assert.equal(tokenRequests.length, 0);
+});
+
+test("connecting stores the site and tokens for the GitHub user", async () => {
+  const { authorize, back } = await connect();
+  assert.equal(authorize.searchParams.get("audience"), "api.atlassian.com");
+  assert.match(authorize.searchParams.get("scope"), /offline_access/);
+  assert.equal(back.status, 303);
+  assert.equal(back.headers.get("location"), origin + "/dashboard");
+  assert.equal((await link()).site_url, "https://demo.atlassian.net");
+  assert.deepEqual(await (await call("/auth/jira/status")).json(), {
+    configured: true,
+    connected: true,
+    site_url: "https://demo.atlassian.net",
+  });
+});
+
+test("an issue key returns every field, all comment pages and the GitHub mentions", async () => {
+  const result = await (await call("/api/context?query=ABC-1")).json();
+  assert.equal(result.jira.fields["Acceptance criteria"], "Must link pull requests");
+  assert.equal(result.jira.fields.Status, "In Progress");
+  assert.deepEqual(result.jira.comments.items.map((c) => c.text), ["comment 0", "comment 1"]);
+  assert.deepEqual(result.jira.issue_links, [{ relation: "blocks", issue: "ABC-2: Next (unknown)" }]);
+  assert.deepEqual(result.jira.unavailable, ["remote links"]);
+  assert.equal(result.github.pull_requests[0].number, 5);
+});
+
+test("search_jira pages through results with an expired token refreshed and rotated", async () => {
+  await db.prepare("UPDATE jira_links SET expires_at = 0").run();
+  const before = (await link()).refresh_token;
+  assert.match(await mcp("search_jira", {}), /"next_page_token": "page-2"/);
+  assert.equal(tokenRequests.at(-1).refresh_token, before);
+  assert.notEqual((await link()).refresh_token, before);
+  assert.match(await mcp("search_jira", { page_token: "page-2" }), /ABC-2/);
+});
+
+test("a revoked refresh token removes the link and asks to reconnect", async () => {
+  await db.prepare("UPDATE jira_links SET expires_at = 0").run();
+  refreshFails = true;
+  assert.match(await mcp("search_jira", {}), /Reconnect at https:\/\/worker\.test\/auth\/jira/);
+  assert.equal(await link(), null);
+  refreshFails = false;
+});
+
+test("disconnect requires the site's origin and deletes the link", async () => {
+  await connect();
+  assert.equal((await call("/auth/jira/disconnect", { method: "POST" })).status, 403);
+  assert.ok(await link());
+  assert.equal((await call("/auth/jira/disconnect", { method: "POST", headers: { Origin: origin } })).status, 200);
+  assert.equal(await link(), null);
+});
