@@ -3,6 +3,7 @@ import { Octokit } from "@octokit/rest";
 import { getComments, type CommentKind } from "./connectors/github/comment";
 import { getIssue } from "./connectors/github/issue";
 import { getPullRequest } from "./connectors/github/pull-request";
+import { jiraForEvidence, jiraIssueEvidence, parseJiraQuery } from "./connectors/jira/link";
 
 const cut = (text: string | null | undefined, max: number) =>
   !text ? "" : text.length > max ? `${text.slice(0, max)}\n…[truncated]` : text;
@@ -78,6 +79,7 @@ async function threadEvidence(env: Env, ctx: Ctx, number: number, kind: "issue" 
       title: item.title,
       url: item.html_url,
       author: item.user?.login,
+      ...("head" in item && { branch: item.head?.ref }),
       state: merged ? "merged" : item.state,
       created: item.created_at,
       merged,
@@ -214,10 +216,25 @@ export function resolveSubject(env: Env, query: string, repoInput?: string) {
   };
 }
 
-export async function gatherEvidence(env: Env, query: string, repoInput?: string, userToken?: string) {
+/** `githubId`: the signed-in user, whose linked Jira account (if any) adds the Jira side. */
+export async function gatherEvidence(env: Env, query: string, repoInput?: string, userToken?: string, githubId?: number) {
   const { owner, repo, subject: q } = resolveSubject(env, query, repoInput);
   const ctx = { gh: userToken === undefined ? client(env) : new Octokit({ auth: userToken }), owner, repo, userScoped: userToken !== undefined };
 
+  const jiraSubject = githubId === undefined ? null : parseJiraQuery(q);
+  if (jiraSubject) {
+    // Without a named repository, look across everything the default owner has.
+    const scope = repoInput?.trim() ? `repo:${owner}/${repo}` : `user:${owner}`;
+    return jiraIssueEvidence(env, ctx.gh, githubId!, jiraSubject, scope);
+  }
+
+  const evidence = await githubEvidence(env, ctx, q);
+  if (githubId === undefined) return evidence;
+  const jira = await jiraForEvidence(env, githubId, evidence);
+  return jira ? { ...evidence, jira } : evidence;
+}
+
+async function githubEvidence(env: Env, ctx: Ctx, q: string) {
   const issueNumber = q.match(/^issue\s*#?\s*(\d+)$/i);
   if (issueNumber) return threadEvidence(env, ctx, Number(issueNumber[1]), "issue");
 

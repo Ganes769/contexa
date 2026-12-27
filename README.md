@@ -28,6 +28,35 @@ What it fetches:
 
 It can read any repository the GitHub App installation can access, plus public repositories.
 
+## Jira connector
+
+Each user links their own Jira Cloud account to their GitHub sign-in. Reads use that user's Jira and GitHub permissions, live; nothing from Jira is copied into D1 except the link and its tokens (`jira_links`).
+
+- **A Jira key or issue URL** (`ABC-123`) in `explain_context`: every field including custom fields, comments, change history, work logs, issue and remote links, plus the GitHub pull requests, issues and commits that mention the key. It searches all of `GITHUB_ALLOWED_OWNER`'s repositories unless `repo` is given.
+- **A PR, issue, file or topic:** the Jira issues whose keys appear in the branch, title, description, commit messages or comments are attached.
+- **`search_jira`:** issues by JQL or text, or all projects, one page at a time.
+
+Lists are bounded so a request stays within Worker limits (300 comments and 300 history entries for a single issue, 100 of each for attached issues, 3 attached issues). Truncation is marked in the result. Attachment names and links are returned, not file contents.
+
+### Set up Jira
+
+1. In the [Atlassian developer console](https://developer.atlassian.com/console/myapps/), create an **OAuth 2.0 integration**.
+2. **Permissions:** add **Jira API** with the classic scopes `read:jira-work` and `read:jira-user`.
+3. **Authorization:** set the callback URL to `https://contexa-web-alpha.vercel.app/auth/jira/callback`. An app has one callback URL, so use a second app for local dev with `http://localhost:8787/auth/jira/callback`.
+4. **Distribution:** enable sharing if anyone other than you will connect.
+5. Set the client ID and secret, and apply the migration:
+
+   ```bash
+   npx wrangler secret put JIRA_CLIENT_ID
+   npx wrangler secret put JIRA_CLIENT_SECRET
+   npx wrangler d1 migrations apply contexa-db --remote
+   ```
+
+   Locally, add `JIRA_CLIENT_ID` and `JIRA_CLIENT_SECRET` to `.dev.vars` and apply with `--local`.
+6. Sign in on the website, then open `/auth/jira` there and approve. MCP clients signed in with the same GitHub account can then read Jira.
+
+`GET /auth/jira/status` reports the link and `POST /auth/jira/disconnect` removes it. To revoke the grant itself, remove the app under your Atlassian account's connected apps.
+
 ## GitHub connector
 
 The GitHub App sends signed JSON deliveries to `POST /webhooks/github`. The Worker stores the latest snapshot for each item in the `contexa_db` D1 binding. It accepts events only for `GITHUB_INSTALLATION_ID`. The owner and repo settings supply MCP defaults.

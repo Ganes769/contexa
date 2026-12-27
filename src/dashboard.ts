@@ -1,4 +1,5 @@
 import { Octokit } from "@octokit/rest";
+import { jiraConfigured } from "./connectors/jira/jira-oauth";
 import { reply, webSession } from "./github-oauth";
 import { connectedClients } from "./mcp-oauth";
 
@@ -57,6 +58,17 @@ async function recent(gh: Octokit, name: string) {
   }));
 }
 
+/** Whether this user linked Jira; null if that can't be read. */
+async function jiraStatus(env: Env, githubId: number) {
+  if (!jiraConfigured(env)) return { configured: false, connected: false, site_url: null };
+  return env.contexa_db
+    .prepare("SELECT site_url FROM jira_links WHERE github_id = ?")
+    .bind(githubId)
+    .first<{ site_url: string }>()
+    .then((link) => ({ configured: true, connected: Boolean(link), site_url: link?.site_url ?? null }))
+    .catch(() => null);
+}
+
 /** `GET /api/dashboard`: what the website shows a signed-in user, read with their own GitHub token. */
 export async function handleDashboard(request: Request, env: Env) {
   if (request.method !== "GET") return reply({ error: "Method not allowed" }, 405, { Allow: "GET" });
@@ -86,6 +98,7 @@ export async function handleDashboard(request: Request, env: Env) {
         }),
       },
       clients,
+      jira: await jiraStatus(env, session.github_id),
     });
   } catch (error) {
     // GitHub no longer accepts the token: the user revoked the App or the token expired.

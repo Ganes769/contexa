@@ -697,3 +697,47 @@ test("signed in on the website, an MCP client connects without a second GitHub s
   routes.set("/user/installations", 403);
   assert.equal((await dashboard()).status, 502);
 });
+
+test("the repository endpoint needs a session and accepts only owner/repo", async () => {
+  const get = (repo, init) => worker.dispatchFetch("https://worker.test/api/repository?repo=" + repo, init);
+  assert.equal((await get("demo/project")).status, 401);
+  assert.equal((await get("demo/project", { method: "POST" })).status, 405);
+
+  const cookie = "s".repeat(43);
+  await db
+    .prepare("INSERT INTO github_sessions (session_hash, github_id, login, access_token, expires_at) VALUES (?, 9, 'dana', 'web-token', unixepoch() + 60)")
+    .bind(createHash("sha256").update(cookie).digest("base64url"))
+    .run();
+  const signedIn = (repo) => get(repo, { headers: { cookie: "__Host-contexa_session=" + cookie } });
+  for (const bad of ["project", "demo/..", "a/b/c"]) assert.equal((await signedIn(bad)).status, 400, bad);
+
+  routes.set("", (request) => {
+    assert.match(request.headers.get("authorization"), /^(bearer|token) web-token$/i);
+    return Response.json({
+      ...repository,
+      html_url: "https://github.com/demo/project",
+      open_issues_count: 3,
+      stargazers_count: 4,
+      forks_count: 0,
+      default_branch: "main",
+    });
+  });
+  routes.set("/pulls", [pr]);
+  routes.set("/issues", [issue, { ...pr, pull_request: { merged_at: later } }]);
+  routes.set("/commits", 409);
+  routes.set("/contributors", [{ login: "alice", html_url: "https://github.com/alice", contributions: 5 }]);
+  routes.set("/languages", { TypeScript: 100 });
+  routes.set("/releases", 500);
+
+  const res = await signedIn("demo/project");
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.deepEqual(data.open, { pulls: 1, issues: 2 });
+  assert.deepEqual(data.activity.map((a) => a.state), ["open", "merged"]);
+  assert.deepEqual(data.commits, []);
+  assert.equal(data.releases, null);
+  assert.deepEqual(data.languages, [{ name: "TypeScript", bytes: 100 }]);
+
+  routes.set("", 404);
+  assert.equal((await signedIn("demo/project")).status, 404);
+});
