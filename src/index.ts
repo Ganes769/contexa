@@ -9,9 +9,9 @@ import { handleRepository } from "./repository";
 import { registerExplainContext } from "./tools/explainContext";
 import { registerSearchJira } from "./tools/searchJira";
 
-function createServer(env: Env, { accessToken, githubId }: McpProps) {
+function createServer(env: Env, { accessToken, githubId }: McpProps, local: boolean) {
   const server = new McpServer({ name: "contexa", version: "1.0" });
-  registerExplainContext(server, env, accessToken, githubId);
+  registerExplainContext(server, env, accessToken, githubId, local);
   registerSearchJira(server, env, githubId);
   return server;
 }
@@ -19,7 +19,8 @@ function createServer(env: Env, { accessToken, githubId }: McpProps) {
 // Reached only with a valid Contexa OAuth token; ctx.props holds the user's GitHub identity and token.
 function signedInMcp(request: Request, env: Env, ctx: ExecutionContext) {
   const props = ctx.props as McpProps;
-  return createMcpHandler(() => createServer(env, props))(request, env, ctx);
+  const local = new URL(request.url).hostname === "localhost";
+  return createMcpHandler(() => createServer(env, props, local))(request, env, ctx);
 }
 
 export default {

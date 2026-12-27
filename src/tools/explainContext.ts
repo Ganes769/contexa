@@ -23,7 +23,7 @@ Answer with:
 Omit sections with nothing to say, except Unknowns.`;
 
 /** `userToken`: the signed-in user's GitHub token. Every read uses it, or the Jira account they linked. */
-export function registerExplainContext(server: McpServer, env: Env, userToken: string, githubId: number) {
+export function registerExplainContext(server: McpServer, env: Env, userToken: string, githubId: number, logEvidence = false) {
   server.registerTool(
     "explain_context",
     {
@@ -68,6 +68,9 @@ export function registerExplainContext(server: McpServer, env: Env, userToken: s
                 : "network error";
         return { isError: true, content: [{ type: "text", text: `Could not load "${query}": ${reason}.` }] };
       }
+
+      // Local debugging only: evidence holds private code and ticket text.
+      if (logEvidence) console.log(`explain_context ${target} "${query}"\n${JSON.stringify(evidence, null, 2)}`);
 
       const parts = [
         INSTRUCTIONS,
