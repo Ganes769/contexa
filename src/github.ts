@@ -192,6 +192,87 @@ async function topic({ gh, owner, repo }: Ctx, query: string) {
   };
 }
 
+export type SearchKind = "pr" | "issue" | "code";
+
+/** A search problem whose message is safe and useful to show the caller. */
+export class SearchError extends Error {}
+
+const SEARCH_PAGE = 25;
+const SEARCH_LIMIT = 1000; // GitHub serves at most this many results per search.
+
+/** Searches one repository as the signed-in user, one page at a time. */
+export async function searchGithub(
+  env: Env,
+  userToken: string,
+  input: { query?: string; repo?: string; kind?: SearchKind; pageToken?: string },
+) {
+  const ctx: Ctx = { gh: new Octokit({ auth: userToken }), ...resolveRepo(env, input.repo), userScoped: true };
+  const query = input.query?.trim() ?? "";
+  const page = Number(input.pageToken || 1);
+  if (!Number.isInteger(page) || page < 1 || page > SEARCH_LIMIT / SEARCH_PAGE) {
+    throw new SearchError("Invalid page_token. Use next_page_token from the previous result.");
+  }
+  if (/(?:^|[\s(-])(?:repo|org|user):/i.test(query.replace(/"[^"]*"/g, ""))) {
+    throw new SearchError("Set the repository with the `repo` argument, not a repo:, org: or user: qualifier.");
+  }
+  return input.kind === "code" ? searchCode(ctx, query, page) : searchThreads(ctx, query, page, input.kind);
+}
+
+/** `next_page_token` and `truncated` for the searches behind one page of results. */
+function paging(page: number, searches: { total_count: number; incomplete_results: boolean }[]) {
+  const more = searches.some((s) => page * SEARCH_PAGE < Math.min(s.total_count, SEARCH_LIMIT));
+  return {
+    ...(searches.some((s) => s.incomplete_results) && { truncated: true }),
+    next_page_token: more ? String(page + 1) : undefined,
+  };
+}
+
+async function searchThreads({ gh, owner, repo }: Ctx, query: string, page: number, kind?: "pr" | "issue") {
+  const typed = /(?<!\S)(?:is|type):(pr|pull-request|issue)(?!\S)/gi;
+  const named = new Set([...query.matchAll(typed)].map((m) => (m[1].toLowerCase() === "issue" ? "issue" : "pr")));
+  const kinds = kind ? [kind] : named.size ? [...named] : ["pr", "issue"];
+  const terms = query.replace(typed, " ").trim();
+  // Parentheses keep the repository filter applied to both sides of an OR.
+  const filter = !query ? "is:open" : /\bOR\b/.test(terms) ? `(${terms})` : terms;
+  // GitHub refuses to return pull requests and issues from one search made with a user token.
+  const searches = await Promise.all(
+    kinds.map((type) =>
+      gh.rest.search.issuesAndPullRequests({
+        q: `${filter} repo:${owner}/${repo} is:${type}`.trim(),
+        sort: "updated",
+        order: "desc",
+        per_page: SEARCH_PAGE,
+        page,
+        advanced_search: "true",
+      }),
+    ),
+  );
+  return {
+    issues: searches
+      .flatMap((s) => s.data.items)
+      .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at))
+      .map((item) => ({
+        number: item.number,
+        title: item.title,
+        url: item.html_url,
+        state: item.pull_request?.merged_at ? "merged" : item.state,
+        author: item.user?.login,
+        updated: item.updated_at,
+        snippet: cut(item.body, 500),
+      })),
+    ...paging(page, searches.map((s) => s.data)),
+  };
+}
+
+async function searchCode({ gh, owner, repo }: Ctx, query: string, page: number) {
+  if (!query) throw new SearchError("Code search needs a `query` with at least one search term.");
+  const { data } = await gh.rest.search.code({ q: `${query} repo:${owner}/${repo}`, per_page: SEARCH_PAGE, page });
+  return {
+    code: data.items.map((item) => ({ path: item.path, url: item.html_url })),
+    ...paging(page, [data]),
+  };
+}
+
 // "repo" or "owner/repo"; defaults to the configured repo. Access is limited to
 // whatever the GitHub App installation can read.
 export function resolveRepo(env: Env, input?: string) {
