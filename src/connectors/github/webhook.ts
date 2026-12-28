@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { storeComment } from "./comment";
 import { storeIssue } from "./issue";
-import { type PullRequest, upsertPullRequest } from "./pull-request";
+import { type PullRequest, storeJiraKeys, upsertPullRequest } from "./pull-request";
 import { eventSchemas, type GitHubPullRequestPayload } from "./types";
 
 export function mapPullRequest(payload: GitHubPullRequestPayload): PullRequest {
@@ -86,7 +86,11 @@ export async function handleGitHubWebhook(request: Request, env: Env): Promise<R
     const data = result.data;
     if ("comment" in data) await storeComment(env.contexa_db, data);
     else if ("issue" in data) await storeIssue(env.contexa_db, data);
-    else await upsertPullRequest(env.contexa_db, mapPullRequest(data));
+    else {
+      const pr = mapPullRequest(data);
+      if (await upsertPullRequest(env.contexa_db, pr))
+        await storeJiraKeys(env.contexa_db, pr, [pr.title, pr.body, data.pull_request.head?.ref]);
+    }
     return Response.json({ success: true });
   } catch {
     console.error("GitHub webhook write failed", {

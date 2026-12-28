@@ -20,7 +20,9 @@ Answer with:
 4. Impact: what depends on it and what could break
 5. Unknowns: what you could not confirm
 
-Omit sections with nothing to say, except Unknowns.`;
+Omit sections with nothing to say, except Unknowns.
+
+For evidence of kind "lines", the subject is the marked lines in \`code\`. Tell their story in time order, oldest first, from \`changes\` (the lines before and after each one) and \`history\` (who last changed each part). For each change, name the pull request, review discussion, issue and Jira ticket behind it, where the evidence has them. If \`changes_scanned\` shows more history, skipped diffs or an unavailable history, say which older history wasn't checked. Renames aren't followed.`;
 
 /** `userToken`: the signed-in user's GitHub token. Every read uses it, or the Jira account they linked. */
 export function registerExplainContext(server: McpServer, env: Env, userToken: string, githubId: number, logEvidence = false) {
@@ -28,7 +30,7 @@ export function registerExplainContext(server: McpServer, env: Env, userToken: s
     "explain_context",
     {
       description:
-        "Use when the user asks why code exists, what a pull request changed, what a GitHub or Jira issue discusses, or the history behind a file or topic " +
+        "Use when the user asks why code or particular lines of a file exist, what a pull request changed, what a GitHub or Jira issue discusses, or the history behind a file or topic " +
         "in a GitHub repository. Jira issues it references are included if the user connected Jira. Works on any repo the signed-in GitHub user can read; " +
         `set \`repo\` to the one the user names, or omit it for ${env.GITHUB_ALLOWED_OWNER}/${env.GITHUB_ALLOWED_REPO}. ` +
         "Fetches the PR, issue, file history or matching PRs from GitHub and returns them with instructions for explaining them.",
@@ -37,7 +39,7 @@ export function registerExplainContext(server: McpServer, env: Env, userToken: s
           .string()
           .trim()
           .min(1)
-          .describe("A PR number (e.g. 12 or PR 12), an issue (issue 12), a GitHub issue or PR URL, a Jira key (ABC-123, optionally followed by the ticket title) or Jira issue URL, a file path (e.g. src/index.ts), or a topic"),
+          .describe("A PR number (e.g. 12 or PR 12), an issue (issue 12), a GitHub issue or PR URL, a Jira key (ABC-123, optionally followed by the ticket title) or Jira issue URL, a file path (e.g. src/index.ts), lines of a file (src/index.ts:40-45, src/index.ts:40 or src/index.ts#L40-L45, optionally followed by @branch, @tag or @sha) or a GitHub file link ending in #L40-L45, or a topic"),
         repo: z
           .string()
           .optional()
@@ -63,8 +65,8 @@ export function registerExplainContext(server: McpServer, env: Env, userToken: s
             ? "not found, or your GitHub account can't access that repository"
             : status
               ? `GitHub request failed (${status})`
-              : (error as Error).message.startsWith("Invalid repo")
-                ? (error as Error).message
+              : /^Invalid (repo|lines)/.test((error as Error).message)
+                ? (error as Error).message.replace(/\.$/, "")
                 : "network error";
         return { isError: true, content: [{ type: "text", text: `Could not load "${query}": ${reason}.` }] };
       }

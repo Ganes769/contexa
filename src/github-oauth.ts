@@ -253,7 +253,7 @@ export async function handleWebRequest(request: Request, env: Env) {
 	} catch (error) {
 		const status = (error as { status?: number }).status;
 		if (error instanceof JiraError) return reply({ error: error.message }, error.status ?? 400);
-		if (error instanceof Error && error.message.startsWith("Invalid repo"))
+		if (error instanceof Error && /^Invalid (repo|lines)/.test(error.message))
 			return reply({ error: error.message }, 400);
 		return reply(
 			{ error: "Could not read GitHub context." },

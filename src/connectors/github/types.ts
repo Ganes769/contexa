@@ -34,7 +34,10 @@ const comment = envelope.extend({
 
 export const eventSchemas = {
   pull_request: envelope.extend({
-    pull_request: issue.extend({ merged_at: timestamp.nullable() }),
+    pull_request: issue.extend({
+      merged_at: timestamp.nullable(),
+      head: z.object({ ref: z.string() }).optional(),
+    }),
   }),
   issues: envelope.extend({ issue }),
   issue_comment: comment.extend({

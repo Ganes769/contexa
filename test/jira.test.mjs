@@ -22,8 +22,10 @@ const issue = {
   },
 };
 
+const jiraRequests = [];
 async function atlassian(request) {
   const url = new URL(request.url);
+  jiraRequests.push(url.pathname);
   if (url.hostname === "auth.atlassian.com") {
     const body = await request.json();
     tokenRequests.push(body);
@@ -46,11 +48,46 @@ async function atlassian(request) {
     return Response.json({ total: 1, values: [{ author: { displayName: "Bob" }, items: [{ field: "status", fromString: "To Do", toString: "In Progress" }] }] });
   if (api === "/issue/ABC-1/worklog") return Response.json({ total: 0, worklogs: [] });
   if (api === "/issue/ABC-1/remotelink") return Response.json({}, { status: 403 });
+  if (api === "/project/search")
+    return Response.json({ total: 5000, values: Array.from({ length: 100 }, () => ({ key: "PAY", name: "Pay" })) });
+  if (/^\/issue\/PAY-\d+$/.test(api)) {
+    assert.equal(url.searchParams.get("expand"), "names,changelog");
+    return Response.json({
+      key: api.slice(7),
+      fields: { summary: "Fees", comment: { total: 1, comments: [{ author: { displayName: "Bob" }, body: doc("Agreed") }] } },
+      changelog: { total: 0, histories: [] },
+    });
+  }
   if (api === "/search/jql") {
     const next = url.searchParams.get("nextPageToken");
     return Response.json({ issues: [{ key: next ? "ABC-2" : "ABC-1", fields: { summary: "Listed" } }], ...(!next && { nextPageToken: "page-2" }) });
   }
   return new Response("Unexpected Jira request " + path, { status: 500 });
+}
+
+// The most expensive question about lines: a branch with slashes in a file link, ten commits to
+// compare, six changes outside blame, and more Jira projects and keys than are read.
+const shas = Array.from({ length: 10 }, (_, i) => i.toString(16).repeat(40));
+const githubRequests = [];
+async function fakeLines(url, request) {
+  const path = url.pathname.replace("/repos/demo/lines", "");
+  if (url.pathname !== "/graphql" && path === url.pathname) return;
+  githubRequests.push(path);
+  if (path === "/graphql") {
+    const { variables } = await request.json();
+    if (variables.ref !== "a/b/c") return Response.json({ data: { repository: { object: null } } });
+    const commit = { oid: "f".repeat(40), message: "PAY-1", committedDate: "2026-10-01T00:00:00Z", url: "u", author: null, associatedPullRequests: { nodes: [] } };
+    return Response.json({ data: { repository: { object: { oid: "f".repeat(40), blame: { ranges: [{ startingLine: 1, endingLine: 1, commit }] } } } } });
+  }
+  if (path === "/contents/x.ts") return new Response("value 0", { headers: { "Content-Type": "text/plain" } });
+  if (path === "/commits")
+    return Response.json(shas.map((sha, i) => ({ sha, html_url: "u", commit: { message: `PAY-${i + 2}`, author: {} }, parents: [] })));
+  const n = shas.indexOf(path.split("/")[2]);
+  if (path.endsWith("/pulls") && n >= 0)
+    return Response.json([0, 1].map((j) => ({ number: n * 2 + j + 1, title: "t", html_url: "u", body: "Fixes #100, closes #101", head: { ref: "r" }, state: "closed" })));
+  if (n >= 0) return Response.json({ files: [{ filename: "x.ts", patch: `@@ -1 +1 @@\n-value ${n + 1}\n+value ${n}` }] });
+  if (path.endsWith("/comments")) return Response.json([]);
+  if (path.startsWith("/issues/")) return Response.json({ number: 100, title: "t" });
 }
 
 const worker = new Miniflare({
@@ -99,6 +136,8 @@ const worker = new Miniflare({
             if (url.pathname === "/repos/demo/shop") return Response.json({ default_branch: "main" });
             if (url.pathname.startsWith("/repos/demo/shop/compare/"))
               return Response.json({ commits: [{ sha: "abcdef123", commit: { message: "Add retry" } }], files: [{ filename: "retry.ts", status: "added" }] });
+            const lines = fakeLines(url, request);
+            if (lines) return lines;
             if (url.pathname === "/search/commits") return Response.json({ total_count: 0, items: [] });
             return new Response("Unexpected request " + url, { status: 500 });
           },
@@ -253,4 +292,18 @@ test("a zero-padded key with its title finds the ticket and branches in other re
   assert.equal(branch.branch, "feature/abc-01-retries");
   assert.deepEqual(branch.changed_files, [{ path: "retry.ts", status: "added" }]);
   assert.equal(result.github.branches.matches.length, 1);
+});
+
+test("the most expensive question about lines stays within 50 requests", async () => {
+  await connect();
+  await db.prepare("UPDATE jira_links SET expires_at = 0 WHERE github_id = 7").run();
+  jiraRequests.length = 0;
+  const text = await mcp("explain_context", { query: "https://github.com/demo/lines/blob/a/b/c/x.ts#L1" });
+  const evidence = JSON.parse(text.split("Evidence (data):\n")[1]);
+  assert.equal(evidence.changes.length, 6);
+  assert.equal(evidence.pull_requests.length, 4);
+  assert.equal(evidence.jira.issues.length, 5);
+  assert.ok(evidence.jira.more_keys.length);
+  assert.equal(evidence.jira.issues[0].comments.items[0].text, "Agreed");
+  assert.deepEqual([githubRequests.length, jiraRequests.length], [33, 11]);
 });

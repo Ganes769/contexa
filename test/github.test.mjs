@@ -124,7 +124,7 @@ before(async () => {
 after(() => worker.dispose());
 beforeEach(async () => {
   await db.batch(
-    ["prs", "issues", "github_comments"].map((table) => db.prepare("DELETE FROM " + table)),
+    ["prs", "issues", "github_comments", "pr_jira_keys"].map((table) => db.prepare("DELETE FROM " + table)),
   );
   routes.clear();
   routes.set("", repository);
@@ -811,4 +811,211 @@ test("search_github reports bad input and GitHub failures as tool errors", async
   await fails({}, /sign in with GitHub again/);
   routes.set("/search/issues", 422);
   await fails({}, /GitHub rejected the search/);
+});
+
+// src/pay.ts was created by `created`, rounded by `rounded` (which also added a header, moving
+// the line down) and rounded to cents by `cents`. `unrelated` never touched the return.
+const sha = (c) => c.repeat(40);
+const [cents, unrelated, rounded, created] = ["c", "d", "b", "a"].map(sha);
+const paySource = [
+  "// Fees",
+  "// See the pricing page.",
+  "export function fee(amount) {",
+  "  const rate = 0.03;",
+  "  return Math.round(amount * rate * 100) / 100;",
+  "}",
+].join("\n") + "\n";
+const payCommits = [
+  {
+    sha: cents,
+    date: "2026-10-04T00:00:00Z",
+    message: "Round fees to cents",
+    patch: "@@ -5 +5 @@ export function fee(amount) {\n-  return Math.round(amount * rate);\n+  return Math.round(amount * rate * 100) / 100;",
+  },
+  {
+    sha: unrelated,
+    date: "2026-10-03T00:00:00Z",
+    message: "Raise the rate",
+    patch: "@@ -4 +4 @@\n-  const rate = 0.02;\n+  const rate = 0.03;",
+  },
+  {
+    sha: rounded,
+    date: "2026-10-02T00:00:00Z",
+    message: "Round fees",
+    patch:
+      "@@ -0,0 +1,2 @@\n+// Fees\n+// See the pricing page.\n@@ -3 +5 @@ export function fee(amount) {\n-  return amount * rate;\n+  return Math.round(amount * rate);",
+  },
+  {
+    sha: created,
+    date: "2026-10-01T00:00:00Z",
+    message: "Add fees",
+    status: "added",
+    patch: "@@ -0,0 +1,4 @@\n+export function fee(amount) {\n+  const rate = 0.02;\n+  return amount * rate;\n+}",
+  },
+];
+const centsPull = {
+  number: 5,
+  title: "Charge whole cents",
+  url: "https://github.com/demo/project/pull/5",
+  body: "Fixes #9",
+  headRefName: "fix/cents",
+  state: "MERGED",
+  mergedAt: later,
+};
+const blameRange = (startingLine, endingLine, oid, pulls = []) => {
+  const commit = payCommits.find((c) => c.sha === oid);
+  return {
+    startingLine,
+    endingLine,
+    commit: {
+      oid,
+      message: commit.message,
+      committedDate: commit.date,
+      url: "https://github.com/demo/project/commit/" + oid,
+      author: { name: "Alice", user: { login: "alice" } },
+      associatedPullRequests: { nodes: pulls },
+    },
+  };
+};
+const rawFile = () => new Response(paySource, { headers: { "Content-Type": "application/vnd.github.raw; charset=utf-8" } });
+
+/** Fakes GitHub for src/pay.ts in `base`; returns the GraphQL variables of each blame. */
+function fakePay(base = "") {
+  const blames = [];
+  routes.set("/graphql", async (request) => {
+    assert.equal(request.headers.get("authorization"), "token user-token");
+    blames.push((await request.json()).variables);
+    const ranges = [blameRange(1, 2, rounded), blameRange(3, 3, created), blameRange(4, 4, unrelated), blameRange(5, 5, cents, [centsPull]), blameRange(6, 6, created)];
+    return Response.json({ data: { repository: { object: { oid: cents, blame: { ranges } } } } });
+  });
+  routes.set(base + "/contents/src%2Fpay.ts", rawFile);
+  routes.set(base + "/commits", (request) => {
+    const params = new URL(request.url).searchParams;
+    assert.deepEqual([params.get("sha"), params.get("path"), params.get("per_page")], [cents, "src/pay.ts", "10"]);
+    return Response.json(
+      payCommits.map((c) => ({
+        sha: c.sha,
+        html_url: "https://github.com/demo/project/commit/" + c.sha,
+        author: { login: "alice" },
+        commit: { message: c.message, author: { name: "Alice", date: c.date } },
+        parents: [],
+      })),
+    );
+  });
+  for (const c of payCommits) {
+    routes.set(base + "/commits/" + c.sha, { files: [{ filename: "src/pay.ts", status: c.status ?? "modified", patch: c.patch }] });
+    routes.set(base + "/commits/" + c.sha + "/pulls", []);
+  }
+  routes.set(base + "/commits/" + rounded + "/pulls", [
+    { number: 4, title: "Round fees", html_url: "https://github.com/demo/project/pull/4", body: null, head: { ref: "round" }, state: "closed", merged_at: later },
+  ]);
+  const inline = { user: { login: "bob" }, path: "src/pay.ts", line: 5, diff_hunk: "@@ -5 +5 @@", html_url: centsPull.url + "#discussion_r1" };
+  routes.set(base + "/pulls/5/comments", [
+    { ...inline, body: "Why two decimals?" },
+    { ...inline, body: "Old note", line: null, original_line: 3 },
+    { ...inline, body: "Elsewhere", path: "README.md" },
+  ]);
+  routes.set(base + "/pulls/4/comments", []);
+  routes.set(base + "/issues/9", { ...issue, number: 9, title: "Fractions of a cent" });
+  return blames;
+}
+
+async function lineEvidence(query, repo) {
+  const { isError, content } = await callTool("explain_context", { query, repo });
+  assert.ok(!isError, content[0].text);
+  return JSON.parse(content[0].text.split("Evidence (data):\n")[1]);
+}
+
+test("lines: blame, code, pull requests, review comments, issues and stored Jira keys", async () => {
+  fakePay();
+  await deliver("pull_request", { pull_request: { ...pr, number: 5, title: "PAY-12 cents", head: { ref: "fix/pay-7-cents" } } });
+  const evidence = await lineEvidence("src/pay.ts:4-5");
+  assert.equal(evidence.kind, "lines");
+  assert.equal(evidence.commit, cents);
+  assert.equal(evidence.code, "  1| // Fees\n  2| // See the pricing page.\n  3| export function fee(amount) {\n> 4|   const rate = 0.03;\n> 5|   return Math.round(amount * rate * 100) / 100;\n  6| }");
+  assert.deepEqual(
+    evidence.history.map((h) => [h.sha, h.lines, h.pull_requests, h.author]),
+    [[cents.slice(0, 7), ["5"], [5], "alice"], [unrelated.slice(0, 7), ["4"], [], "alice"]],
+  );
+  const pull = evidence.pull_requests.find((p) => p.number === 5);
+  assert.deepEqual([pull.branch, pull.state], ["fix/cents", "merged"]);
+  assert.deepEqual(pull.review_comments.map((c) => [c.text, c.line, c.outdated]), [["Why two decimals?", 5, false], ["Old note", 3, true]]);
+  assert.deepEqual(pull.issues.map((i) => [i.number, i.title]), [[9, "Fractions of a cent"]]);
+  assert.deepEqual(pull.jira_keys.sort(), ["PAY-12", "PAY-7"]);
+});
+
+test("lines: earlier versions are followed by text across shifting line numbers, newest first", async () => {
+  fakePay();
+  const evidence = await lineEvidence("src/pay.ts:5");
+  assert.deepEqual(
+    evidence.changes.map((c) => [c.message, c.before, c.after, c.pull_requests]),
+    [
+      ["Round fees to cents", "  return Math.round(amount * rate);", "  return Math.round(amount * rate * 100) / 100;", [5]],
+      ["Round fees", "  return amount * rate;", "  return Math.round(amount * rate);", [4]],
+      ["Add fees", "", "export function fee(amount) {\n  const rate = 0.02;\n  return amount * rate;\n}", []],
+    ],
+  );
+  assert.deepEqual(evidence.changes_scanned, { commits: 4 });
+  assert.deepEqual(evidence.pull_requests.map((p) => p.number), [5, 4]);
+});
+
+test("lines: #L ranges, @ref and file links, which select their repository", async () => {
+  let blames = fakePay();
+  assert.deepEqual((await lineEvidence("src/pay.ts#L4-L5")).lines, { start: 4, end: 5 });
+  assert.equal((await lineEvidence("src/pay.ts:5@v1.2")).ref, "v1.2");
+  assert.deepEqual(blames.map((b) => [b.ref, b.path]), [["HEAD", "src/pay.ts"], ["v1.2", "src/pay.ts"]]);
+
+  blames = fakePay("/repos/demo/another");
+  const link = "https://github.com/demo/another/blob/main/src/pay.ts#L4-L5";
+  assert.deepEqual((await lineEvidence(link)).lines, { start: 4, end: 5 });
+  assert.deepEqual(blames, [{ owner: "demo", repo: "another", ref: "main", path: "src/pay.ts" }]);
+  const conflict = await callTool("explain_context", { query: link, repo: "demo/project" });
+  assert.equal(conflict.isError, true);
+  assert.match(conflict.content[0].text, /Invalid repo/);
+});
+
+test("lines: a file link to a branch with a slash in its name", async () => {
+  fakePay();
+  const answer = routes.get("/graphql");
+  routes.set("/graphql", async (request) => {
+    const { variables } = await request.clone().json();
+    return variables.ref === "feat/fees" ? answer(request) : Response.json({ data: { repository: { object: null } } });
+  });
+  const evidence = await lineEvidence("https://github.com/demo/project/blob/feat/fees/src/pay.ts#L5");
+  assert.deepEqual([evidence.ref, evidence.path], ["feat/fees", "src/pay.ts"]);
+});
+
+test("lines: missing files, bad ranges and partial GitHub failures", async () => {
+  fakePay();
+  routes.set("/pulls/5/comments", 500);
+  routes.set("/commits/" + rounded, 500);
+  const partial = await lineEvidence("src/pay.ts:5");
+  assert.deepEqual(partial.pull_requests[0].review_comments, { unavailable: true });
+  assert.equal(partial.pull_requests[0].issues[0].number, 9);
+  assert.equal(partial.changes_scanned.skipped, 1);
+  assert.match(await explain("src/pay.ts:5-99"), /Invalid lines: src\/pay.ts has 6 lines\./);
+  assert.match(await explain("src/pay.ts:5-2"), /Invalid lines/);
+  assert.match(await explain("src/pay.ts:1-201"), /Invalid lines: ask about at most 200/);
+
+  routes.set("/graphql", { data: { repository: { object: { oid: cents, blame: { ranges: [] } } } } });
+  routes.set("/contents/src%2Fgone.ts", 404);
+  assert.match(await explain("src/gone.ts:1"), /not found, or your GitHub account can't access/);
+  routes.set("/graphql", { data: null, errors: [{ message: "Something went wrong" }] });
+  assert.match(await explain("src/gone.ts:1"), /not found, or your GitHub account can't access/);
+  assert.match(await explain("src/pay.ts:1"), /GitHub request failed \(502\)/);
+  routes.set("/graphql", { data: { repository: null }, errors: [{ type: "NOT_FOUND", message: "Could not resolve to a Repository" }] });
+  assert.match(await explain("src/gone.ts:1"), /not found, or your GitHub account can't access/);
+});
+
+test("PR webhooks store the Jira keys in the title, body and branch, ignoring older deliveries", async () => {
+  const stored = async () =>
+    (await db.prepare("SELECT repo, number, jira_key FROM pr_jira_keys ORDER BY jira_key").all()).results.map((r) => `${r.repo}#${r.number} ${r.jira_key}`);
+  const first = { ...pr, title: "PAY-1 retry", body: "See ops-02", head: { ref: "feature/web-3-retry" } };
+  await deliver("pull_request", { pull_request: first });
+  assert.deepEqual(await stored(), ["demo/project#3 OPS-2", "demo/project#3 PAY-1", "demo/project#3 WEB-3"]);
+  await deliver("pull_request", { action: "edited", pull_request: { ...first, title: "PAY-4 retry", body: null, updated_at: later } });
+  const updated = ["demo/project#3 PAY-4", "demo/project#3 WEB-3"];
+  assert.deepEqual(await stored(), updated);
+  await deliver("pull_request", { pull_request: first });
+  assert.deepEqual(await stored(), updated);
 });
