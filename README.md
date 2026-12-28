@@ -28,6 +28,17 @@ What it fetches:
 
 It can read any repository the GitHub App installation can access, plus public repositories.
 
+## Tool: `search_github`
+
+Lists or searches one repository with the signed-in user's GitHub permissions, one page at a time. All inputs are optional.
+
+| Input | Description |
+|---|---|
+| `query` | Words and GitHub search qualifiers (`login bug is:open author:alice`). Defaults to the most recently updated open PRs and issues. Required when `kind` is `code` |
+| `repo` | `repo` or `owner/repo`. Defaults to `GITHUB_ALLOWED_OWNER/GITHUB_ALLOWED_REPO` |
+| `kind` | `pr`, `issue` or `code`. Defaults to PRs and issues |
+| `page_token` | `next_page_token` from the previous result |
+
 ## Jira connector
 
 Each user links their own Jira Cloud account to their GitHub sign-in. Reads use that user's Jira and GitHub permissions, live; nothing from Jira is copied into D1 except the link and its tokens (`jira_links`).

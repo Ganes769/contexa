@@ -7,12 +7,14 @@ import { handleJiraAuth } from "./connectors/jira/jira-oauth";
 import { handleMcp, type McpProps } from "./mcp-oauth";
 import { handleRepository } from "./repository";
 import { registerExplainContext } from "./tools/explainContext";
+import { registerSearchGithub } from "./tools/searchGithub";
 import { registerSearchJira } from "./tools/searchJira";
 
 function createServer(env: Env, { accessToken, githubId }: McpProps, local: boolean) {
   const server = new McpServer({ name: "contexa", version: "1.0" });
   registerExplainContext(server, env, accessToken, githubId, local);
   registerSearchJira(server, env, githubId);
+  registerSearchGithub(server, env, accessToken);
   return server;
 }
 
