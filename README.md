@@ -15,7 +15,7 @@ This registers the Contexa MCP server automatically. Run `/mcp`, choose `contexa
 
 | Input | Required | Description |
 |---|---|---|
-| `query` | Yes | A PR (`12`, `PR 12`, `#12`), issue (`issue 12`, `issue #12`), GitHub issue or PR URL, file path (`src/index.ts`), or topic (`auth`) |
+| `query` | Yes | A PR (`12`, `PR 12`, `#12`), issue (`issue 12`, `issue #12`), GitHub issue or PR URL, file path (`src/index.ts`), lines of a file (see below), or topic (`auth`) |
 | `repo` | No | `repo` or `owner/repo`. Defaults to `GITHUB_ALLOWED_OWNER/GITHUB_ALLOWED_REPO` |
 | `content` | No | Extra text, a diff or notes to consider |
 
@@ -24,6 +24,7 @@ What it fetches:
 - **PR:** description, commits, changed files with patches, discussion and review comments.
 - **Issue:** title, author, state, description and discussion.
 - **File:** current content (first ~6,000 characters), recent commits and the PRs behind them.
+- **Lines** (`src/a.ts:40-45`, `src/a.ts:40`, `src/a.ts#L40-L45`, each optionally `@ref`, or a GitHub file link ending in `#L40-L45`; at most 200 lines): the code, who last changed each part, up to 6 earlier versions from the file's last 10 commits, and their PRs, review comments, closed issues and Jira tickets. Blame shows only the last change to a line, renames aren't followed, and commits whose diff GitHub omits are skipped. Jira keys from a PR's branch are known only for PRs the webhook saw since migration `0006`.
 - **Topic:** matching pull requests.
 
 It can read any repository the GitHub App installation can access, plus public repositories.

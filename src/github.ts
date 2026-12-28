@@ -4,8 +4,9 @@ import { getComments, type CommentKind } from "./connectors/github/comment";
 import { getIssue } from "./connectors/github/issue";
 import { getPullRequest } from "./connectors/github/pull-request";
 import { jiraForEvidence, jiraIssueEvidence, parseJiraQuery } from "./connectors/jira/link";
+import { lineEvidence, parseLineQuery } from "./line-history";
 
-const cut = (text: string | null | undefined, max: number) =>
+export const cut = (text: string | null | undefined, max: number) =>
   !text ? "" : text.length > max ? `${text.slice(0, max)}\n…[truncated]` : text;
 
 function client(env: Env) {
@@ -19,7 +20,7 @@ function client(env: Env) {
   });
 }
 
-type Ctx = { gh: Octokit; owner: string; repo: string; userScoped: boolean };
+export type Ctx = { gh: Octokit; owner: string; repo: string; userScoped: boolean };
 
 // Only a GitHub server error permits substituting a webhook snapshot.
 // Authorization failures, missing resources and network errors fail closed.
@@ -286,8 +287,11 @@ export function resolveRepo(env: Env, input?: string) {
 export function resolveSubject(env: Env, query: string, repoInput?: string) {
   const q = query.trim();
   const link = q.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(issues|pull)\/(\d+)(?:[/?#].*)?$/i);
-  const { owner, repo } = resolveRepo(env, repoInput?.trim() || link?.[1]);
-  if (link && link[1].toLowerCase() !== `${owner}/${repo}`.toLowerCase()) {
+  // A link to lines of a file stays whole: its ref and path are read from it later.
+  const blob = q.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/blob\/[^#\s]+#L\d/i);
+  const linked = link?.[1] ?? blob?.[1];
+  const { owner, repo } = resolveRepo(env, repoInput?.trim() || linked);
+  if (linked && linked.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) {
     throw new Error("Invalid repo. The GitHub link and repo argument refer to different repositories.");
   }
   return {
@@ -314,6 +318,10 @@ export async function gatherEvidence(env: Env, query: string, repoInput?: string
 }
 
 async function githubEvidence(env: Env, ctx: Ctx, q: string) {
+  // Lines are only ever read as the signed-in user.
+  const lines = ctx.userScoped ? parseLineQuery(q) : null;
+  if (lines) return lineEvidence(env, ctx, lines);
+
   const issueNumber = q.match(/^issue\s*#?\s*(\d+)$/i);
   if (issueNumber) return threadEvidence(env, ctx, Number(issueNumber[1]), "issue");
 

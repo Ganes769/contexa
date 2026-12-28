@@ -1,10 +1,14 @@
 import type { Octokit } from "@octokit/rest";
 import { findBranches } from "./branches";
-import { getJiraIssue, listJiraProjects, searchJira, textJql } from "./jira-api";
+import { getJiraIssue, getJiraIssueBrief, listJiraProjects, searchJira, textJql } from "./jira-api";
 import { jiraConfigured, jiraConnection, jiraConnectUrl, JiraError, type JiraConnection } from "./jira-oauth";
 
 /** How many referenced issues are loaded alongside GitHub evidence. */
 const MAX_LINKED = 3;
+/** A question about lines follows several changes, so more issues are worth loading. */
+const MAX_LINKED_LINES = 5;
+/** 100 projects a page; bounds the requests made for a question about lines. */
+const LINE_PROJECT_PAGES = 5;
 
 const cut = (text: string | null | undefined, max: number) => (text ?? "").slice(0, max);
 
@@ -29,7 +33,7 @@ export function parseJiraQuery(query: string) {
 }
 
 /** Every distinct string shaped like an issue key, in order of appearance. */
-function candidateKeys(texts: unknown[]) {
+export function candidateKeys(texts: unknown[]) {
 	// Case-insensitive because branch names are often lowercase; checked against real projects later.
 	const found = texts.flatMap((t) => (typeof t === "string" ? (t.match(/\b[A-Za-z][A-Za-z0-9_]{1,9}-\d+\b/g) ?? []) : []));
 	return [...new Set(found.map(canonical))];
@@ -44,13 +48,14 @@ function evidenceTexts(evidence: any): unknown[] {
 		evidence.description,
 		...(evidence.commits ?? []).map((c: any) => c.message),
 		...(evidence.history ?? []).map((c: any) => c.message),
-		...prs.flatMap((p: any) => [p.title, p.description]),
+		...(evidence.changes ?? []).map((c: any) => c.message),
+		...prs.flatMap((p: any) => [p.title, p.description, p.branch, ...(p.jira_keys ?? [])]),
 		...(evidence.discussion ?? []).map((c: any) => c.text),
 	];
 }
 
-async function issuesFor(jira: JiraConnection, keys: string[]) {
-	const results = await Promise.allSettled(keys.map((key) => getJiraIssue(jira, key, 1)));
+async function issuesFor(jira: JiraConnection, keys: string[], load: (key: string) => Promise<unknown>) {
+	const results = await Promise.allSettled(keys.map(load));
 	return results.map((result, i) =>
 		result.status === "fulfilled" ? result.value : { key: keys[i], error: (result.reason as Error).message },
 	);
@@ -70,16 +75,22 @@ export async function jiraForEvidence(env: Env, githubId: number, evidence: unkn
 			return candidates.length
 				? { connected: false, possible_keys: candidates.slice(0, 10), connect_url: jiraConnectUrl(env) }
 				: undefined;
+		const lines = kind === "lines";
+		const max = lines ? MAX_LINKED_LINES : MAX_LINKED;
 		let keys: string[] = [];
 		if (candidates.length) {
-			const projects = new Set((await listJiraProjects(jira)).projects.map((p) => p.key));
+			const projects = new Set(
+				(await listJiraProjects(jira, lines ? LINE_PROJECT_PAGES : undefined)).projects.map((p) => p.key),
+			);
 			keys = candidates.filter((k) => projects.has(k.slice(0, k.lastIndexOf("-"))));
 		}
 		const matches = kind === "topic" && query ? (await searchJira(jira, textJql(query), undefined, 10)).issues : [];
 		if (!keys.length && !matches.length) return undefined;
 		return {
-			issues: await issuesFor(jira, keys.slice(0, MAX_LINKED)),
-			...(keys.length > MAX_LINKED && { more_keys: keys.slice(MAX_LINKED) }),
+			issues: await issuesFor(jira, keys.slice(0, max), (key) =>
+				lines ? getJiraIssueBrief(jira, key) : getJiraIssue(jira, key, 1),
+			),
+			...(keys.length > max && { more_keys: keys.slice(max) }),
 			...(matches.length && { matching_issues: matches }),
 		};
 	} catch (error) {

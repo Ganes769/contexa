@@ -66,7 +66,65 @@ export function simplify(value: unknown): unknown {
 	return entries.length ? Object.fromEntries(entries) : undefined;
 }
 
-type RawIssue = { key: string; fields: Record<string, any>; names?: Record<string, string> };
+type RawIssue = {
+	key: string;
+	fields: Record<string, any>;
+	names?: Record<string, string>;
+	changelog?: { total?: number; histories?: any[] };
+};
+
+/** An issue's own fields and links. Comments and work logs are read as lists. */
+function overview(issue: RawIssue) {
+	const { comment: _comment, worklog: _worklog, issuelinks, ...rest } = issue.fields;
+	const fields: Record<string, unknown> = {};
+	for (const [id, raw] of Object.entries(rest)) {
+		const value = simplify(raw);
+		if (value !== undefined) fields[issue.names?.[id] ?? id] = value;
+	}
+	return {
+		fields,
+		issue_links: (issuelinks ?? []).map((link: any) => ({
+			relation: link.outwardIssue ? link.type.outward : link.type.inward,
+			issue: simplify(link.outwardIssue ?? link.inwardIssue),
+		})),
+	};
+}
+
+const commentEntry = (c: any) => ({
+	by: c.author?.displayName,
+	created: c.created,
+	text: cut(c.body ? adf(c.body) : "", 1500),
+});
+
+const historyEntry = (h: any) => ({
+	by: h.author?.displayName,
+	date: h.created,
+	changes: h.items.map(
+		(i: any) => `${i.field}: ${cut(i.fromString ?? "none", 200)} → ${cut(i.toString ?? "none", 200)}`,
+	),
+});
+
+/**
+ * An issue with its comments and history from a single request, for when several are loaded
+ * at once. Holds what Jira returns with the issue; no work logs or remote links.
+ */
+export async function getJiraIssueBrief(jira: JiraConnection, key: string) {
+	const issue = await get<RawIssue>(jira, "/issue/" + encodeURIComponent(key), {
+		fields: "*all",
+		expand: "names,changelog",
+	});
+	const list = (items: any[] = [], total: number | undefined, map: (item: any) => unknown) => ({
+		items: items.map(map),
+		...((total ?? 0) > items.length && { truncated: true }),
+	});
+	return {
+		key: issue.key,
+		url: `${jira.siteUrl}/browse/${issue.key}`,
+		...overview(issue),
+		comments: list(issue.fields.comment?.comments, issue.fields.comment?.total, commentEntry),
+		history: list(issue.changelog?.histories, issue.changelog?.total, historyEntry),
+	};
+}
 
 /**
  * One issue with every field (custom fields under their display names), comments, history,
@@ -82,12 +140,7 @@ export async function getJiraIssue(jira: JiraConnection, key: string, pages = 3)
 		get<any[]>(jira, path + "/remotelink"),
 	]);
 
-	const { comment: _comment, worklog: _worklog, issuelinks, ...rest } = issue.fields;
-	const fields: Record<string, unknown> = {};
-	for (const [id, raw] of Object.entries(rest)) {
-		const value = simplify(raw);
-		if (value !== undefined) fields[issue.names?.[id] ?? id] = value;
-	}
+	const { fields, issue_links } = overview(issue);
 
 	const unavailable: string[] = [];
 	const list = <T>(name: string, result: PromiseSettledResult<T>, map: (value: T) => unknown) => {
@@ -103,22 +156,9 @@ export async function getJiraIssue(jira: JiraConnection, key: string, pages = 3)
 		key: issue.key,
 		url: `${jira.siteUrl}/browse/${issue.key}`,
 		fields,
-		issue_links: (issuelinks ?? []).map((link: any) => ({
-			relation: link.outwardIssue ? link.type.outward : link.type.inward,
-			issue: simplify(link.outwardIssue ?? link.inwardIssue),
-		})),
-		comments: entries("comments", comments, (c) => ({
-			by: c.author?.displayName,
-			created: c.created,
-			text: cut(c.body ? adf(c.body) : "", 1500),
-		})),
-		history: entries("history", history, (h) => ({
-			by: h.author?.displayName,
-			date: h.created,
-			changes: h.items.map(
-				(i: any) => `${i.field}: ${cut(i.fromString ?? "none", 200)} → ${cut(i.toString ?? "none", 200)}`,
-			),
-		})),
+		issue_links,
+		comments: entries("comments", comments, commentEntry),
+		history: entries("history", history, historyEntry),
 		work_logs: entries("work logs", worklogs, (w) => ({
 			by: w.author?.displayName,
 			started: w.started,
@@ -150,9 +190,9 @@ export async function searchJira(jira: JiraConnection, jql: string, pageToken?: 
 	};
 }
 
-/** Every project the user can see (up to 1,000). */
-export async function listJiraProjects(jira: JiraConnection) {
-	const page = await paged<any>(jira, "/project/search", "values", 10);
+/** Every project the user can see, up to `pages` pages of 100. */
+export async function listJiraProjects(jira: JiraConnection, pages = 10) {
+	const page = await paged<any>(jira, "/project/search", "values", pages);
 	return {
 		projects: page.items.map((p) => ({ key: p.key as string, name: p.name as string, type: p.projectTypeKey })),
 		...(page.truncated && { truncated: true }),
