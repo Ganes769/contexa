@@ -4,6 +4,7 @@ import { createMcpHandler } from "agents/mcp/server";
 import { handleGitHubWebhook } from "./connectors/github/webhook";
 import { handleDashboard } from "./dashboard";
 import { handleJiraAuth } from "./connectors/jira/jira-oauth";
+import { handleInstalled } from "./installation";
 import { handleMcp, type McpProps } from "./mcp-oauth";
 import { handleRepository } from "./repository";
 import { handleSearch } from "./search";
@@ -50,6 +51,7 @@ export default {
     if (["/auth/jira", "/auth/jira/callback", "/auth/jira/status", "/auth/jira/disconnect"].includes(path)) {
       return handleJiraAuth(request, env);
     }
+    if (path === "/auth/github/installed") return handleInstalled(request, env);
     if (path === "/api/dashboard") return handleDashboard(request, env);
     if (path === "/api/repository") return handleRepository(request, env);
     if (path === "/api/search/github" || path === "/api/search/jira") {
