@@ -307,3 +307,12 @@ test("the most expensive question about lines stays within 50 requests", async (
   assert.equal(evidence.jira.issues[0].comments.items[0].text, "Agreed");
   assert.deepEqual([githubRequests.length, jiraRequests.length], [33, 11]);
 });
+
+test("the website Jira search needs a connection, and returns issues once there is one", async () => {
+  await db.prepare("DELETE FROM jira_links").run();
+  assert.equal((await call("/api/search/jira")).status, 409);
+  await connect();
+  const res = await call("/api/search/jira?query=retry");
+  assert.equal(res.status, 200);
+  assert.ok((await res.json()).issues.length);
+});

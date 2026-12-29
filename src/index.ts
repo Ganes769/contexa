@@ -6,6 +6,7 @@ import { handleDashboard } from "./dashboard";
 import { handleJiraAuth } from "./connectors/jira/jira-oauth";
 import { handleMcp, type McpProps } from "./mcp-oauth";
 import { handleRepository } from "./repository";
+import { handleSearch } from "./search";
 import { registerExplainContext } from "./tools/explainContext";
 import { registerSearchGithub } from "./tools/searchGithub";
 import { registerSearchJira } from "./tools/searchJira";
@@ -51,6 +52,9 @@ export default {
     }
     if (path === "/api/dashboard") return handleDashboard(request, env);
     if (path === "/api/repository") return handleRepository(request, env);
+    if (path === "/api/search/github" || path === "/api/search/jira") {
+      return handleSearch(request, env);
+    }
     if (path === "/webhooks/github") {
       return handleGitHubWebhook(request, env);
     }

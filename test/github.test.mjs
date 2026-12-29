@@ -1019,3 +1019,22 @@ test("PR webhooks store the Jira keys in the title, body and branch, ignoring ol
   await deliver("pull_request", { pull_request: first });
   assert.deepEqual(await stored(), updated);
 });
+
+test("the website search endpoint needs a session and searches as its user", async () => {
+  const get = (params, headers) => worker.dispatchFetch("https://worker.test/api/search/github?" + params, { headers });
+  assert.equal((await get("repo=demo/project")).status, 401);
+
+  const cookie = "q".repeat(43);
+  await db
+    .prepare("INSERT INTO github_sessions (session_hash, github_id, login, access_token, expires_at) VALUES (?, 11, 'sam', 'web-token', unixepoch() + 60)")
+    .bind(createHash("sha256").update(cookie).digest("base64url"))
+    .run();
+  const signedIn = { cookie: "__Host-contexa_session=" + cookie };
+  const requests = fakeThreadSearch();
+  const res = await get("repo=demo/project&query=crash&kind=pr", signedIn);
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).issues[0].number, 3);
+  assert.deepEqual(requests.map((r) => r.auth), ["token web-token"]);
+  assert.equal((await get("repo=demo/project&kind=wiki", signedIn)).status, 400);
+  assert.equal((await get("repo=demo/project&query=repo:other/x", signedIn)).status, 400);
+});

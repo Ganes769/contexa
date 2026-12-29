@@ -3,7 +3,11 @@ import { Octokit } from "@octokit/rest";
 import { getComments, type CommentKind } from "./connectors/github/comment";
 import { getIssue } from "./connectors/github/issue";
 import { getPullRequest } from "./connectors/github/pull-request";
-import { jiraForEvidence, jiraIssueEvidence, parseJiraQuery } from "./connectors/jira/link";
+import {
+  jiraForEvidence,
+  jiraIssueEvidence,
+  parseJiraQuery,
+} from "./connectors/jira/link";
 import { lineEvidence, parseLineQuery } from "./line-history";
 
 export const cut = (text: string | null | undefined, max: number) =>
@@ -20,25 +24,41 @@ function client(env: Env) {
   });
 }
 
-export type Ctx = { gh: Octokit; owner: string; repo: string; userScoped: boolean };
+export type Ctx = {
+  gh: Octokit;
+  owner: string;
+  repo: string;
+  userScoped: boolean;
+};
 
 // Only a GitHub server error permits substituting a webhook snapshot.
 // Authorization failures, missing resources and network errors fail closed.
 function serverError(error: unknown): Error {
   const status = (error as { status?: number })?.status;
-  if (error instanceof Error && status && status >= 500 && status < 600) return error;
+  if (error instanceof Error && status && status >= 500 && status < 600)
+    return error;
   throw error;
 }
 
-async function threadEvidence(env: Env, ctx: Ctx, number: number, kind: "issue" | "pull_request") {
+async function threadEvidence(
+  env: Env,
+  ctx: Ctx,
+  number: number,
+  kind: "issue" | "pull_request",
+) {
   const { gh, owner, repo } = ctx;
   const issue = { owner, repo, issue_number: number };
   const pull = { owner, repo, pull_number: number };
   const [details, comments, reviews] = await Promise.all([
-    (kind === "issue" ? gh.rest.issues.get(issue) : gh.rest.pulls.get(pull)).catch(serverError),
+    (kind === "issue"
+      ? gh.rest.issues.get(issue)
+      : gh.rest.pulls.get(pull)
+    ).catch(serverError),
     gh.rest.issues.listComments({ ...issue, per_page: 30 }).catch(serverError),
     kind === "pull_request"
-      ? gh.rest.pulls.listReviewComments({ ...pull, per_page: 30 }).catch(serverError)
+      ? gh.rest.pulls
+          .listReviewComments({ ...pull, per_page: 30 })
+          .catch(serverError)
       : undefined,
   ]);
 
@@ -46,8 +66,11 @@ async function threadEvidence(env: Env, ctx: Ctx, number: number, kind: "issue" 
   // also refer to a different repository after a transfer, deletion or rename.
   if (details instanceof Error && comments instanceof Error) throw details;
   const needsSnapshot =
-    details instanceof Error || comments instanceof Error || reviews instanceof Error;
-  if (ctx.userScoped && needsSnapshot) throw [details, comments, reviews].find((r) => r instanceof Error);
+    details instanceof Error ||
+    comments instanceof Error ||
+    reviews instanceof Error;
+  if (ctx.userScoped && needsSnapshot)
+    throw [details, comments, reviews].find((r) => r instanceof Error);
   const thread = needsSnapshot
     ? {
         installationId: Number(env.GITHUB_INSTALLATION_ID),
@@ -109,7 +132,11 @@ async function threadEvidence(env: Env, ctx: Ctx, number: number, kind: "issue" 
     discussion:
       comments instanceof Error
         ? await storedComments("discussion", comments)
-        : comments.data.map((c) => ({ by: c.user?.login, text: cut(c.body, 800), url: c.html_url })),
+        : comments.data.map((c) => ({
+            by: c.user?.login,
+            text: cut(c.body, 800),
+            url: c.html_url,
+          })),
     review_comments:
       reviews instanceof Error
         ? await storedComments("review", reviews)
@@ -132,32 +159,64 @@ async function pullRequest(env: Env, ctx: Ctx, pull_number: number) {
   ]);
   return {
     ...pr,
-    commits: commits.data.map((c) => ({ sha: c.sha.slice(0, 7), message: cut(c.commit.message, 300) })),
-    files: files.data.map((f) => ({ path: f.filename, status: f.status, patch: cut(f.patch, 1500) })),
+    commits: commits.data.map((c) => ({
+      sha: c.sha.slice(0, 7),
+      message: cut(c.commit.message, 300),
+    })),
+    files: files.data.map((f) => ({
+      path: f.filename,
+      status: f.status,
+      patch: cut(f.patch, 1500),
+    })),
   };
 }
 
 async function file({ gh, owner, repo }: Ctx, path: string) {
-  const commits = await gh.rest.repos.listCommits({ owner, repo, path, per_page: 10 });
+  const commits = await gh.rest.repos.listCommits({
+    owner,
+    repo,
+    path,
+    per_page: 10,
+  });
   if (commits.data.length === 0) return null;
 
   const [content, ...prs] = await Promise.all([
     gh.rest.repos.getContent({ owner, repo, path }).catch(() => null),
-    ...commits.data.slice(0, 5).map((c) =>
-      gh.rest.repos.listPullRequestsAssociatedWithCommit({ owner, repo, commit_sha: c.sha }),
-    ),
+    ...commits.data
+      .slice(0, 5)
+      .map((c) =>
+        gh.rest.repos.listPullRequestsAssociatedWithCommit({
+          owner,
+          repo,
+          commit_sha: c.sha,
+        }),
+      ),
   ]);
 
   let text = "";
-  if (content && !Array.isArray(content.data) && content.data.type === "file" && "content" in content.data) {
-    const bytes = Uint8Array.from(atob(content.data.content.replace(/\n/g, "")), (ch) => ch.charCodeAt(0));
+  if (
+    content &&
+    !Array.isArray(content.data) &&
+    content.data.type === "file" &&
+    "content" in content.data
+  ) {
+    const bytes = Uint8Array.from(
+      atob(content.data.content.replace(/\n/g, "")),
+      (ch) => ch.charCodeAt(0),
+    );
     text = cut(new TextDecoder().decode(bytes), 6000);
   }
 
   const seen = new Set<number>();
-  const pullRequests = prs.flatMap((r) => r.data)
+  const pullRequests = prs
+    .flatMap((r) => r.data)
     .filter((p) => !seen.has(p.number) && seen.add(p.number))
-    .map((p) => ({ number: p.number, title: p.title, url: p.html_url, description: cut(p.body, 1500) }));
+    .map((p) => ({
+      number: p.number,
+      title: p.title,
+      url: p.html_url,
+      description: cut(p.body, 1500),
+    }));
 
   return {
     kind: "file",
@@ -205,36 +264,73 @@ const SEARCH_LIMIT = 1000; // GitHub serves at most this many results per search
 export async function searchGithub(
   env: Env,
   userToken: string,
-  input: { query?: string; repo?: string; kind?: SearchKind; pageToken?: string },
+  input: {
+    query?: string;
+    repo?: string;
+    kind?: SearchKind;
+    pageToken?: string;
+  },
 ) {
-  const ctx: Ctx = { gh: new Octokit({ auth: userToken }), ...resolveRepo(env, input.repo), userScoped: true };
+  const ctx: Ctx = {
+    gh: new Octokit({ auth: userToken }),
+    ...resolveRepo(env, input.repo),
+    userScoped: true,
+  };
   const query = input.query?.trim() ?? "";
   const page = Number(input.pageToken || 1);
-  if (!Number.isInteger(page) || page < 1 || page > SEARCH_LIMIT / SEARCH_PAGE) {
-    throw new SearchError("Invalid page_token. Use next_page_token from the previous result.");
+  if (
+    !Number.isInteger(page) ||
+    page < 1 ||
+    page > SEARCH_LIMIT / SEARCH_PAGE
+  ) {
+    throw new SearchError(
+      "Invalid page_token. Use next_page_token from the previous result.",
+    );
   }
   if (/(?:^|[\s(-])(?:repo|org|user):/i.test(query.replace(/"[^"]*"/g, ""))) {
-    throw new SearchError("Set the repository with the `repo` argument, not a repo:, org: or user: qualifier.");
+    throw new SearchError(
+      "Set the repository with the `repo` argument, not a repo:, org: or user: qualifier.",
+    );
   }
-  return input.kind === "code" ? searchCode(ctx, query, page) : searchThreads(ctx, query, page, input.kind);
+  return input.kind === "code"
+    ? searchCode(ctx, query, page)
+    : searchThreads(ctx, query, page, input.kind);
 }
 
 /** `next_page_token` and `truncated` for the searches behind one page of results. */
-function paging(page: number, searches: { total_count: number; incomplete_results: boolean }[]) {
-  const more = searches.some((s) => page * SEARCH_PAGE < Math.min(s.total_count, SEARCH_LIMIT));
+function paging(
+  page: number,
+  searches: { total_count: number; incomplete_results: boolean }[],
+) {
+  const more = searches.some(
+    (s) => page * SEARCH_PAGE < Math.min(s.total_count, SEARCH_LIMIT),
+  );
   return {
     ...(searches.some((s) => s.incomplete_results) && { truncated: true }),
     next_page_token: more ? String(page + 1) : undefined,
   };
 }
 
-async function searchThreads({ gh, owner, repo }: Ctx, query: string, page: number, kind?: "pr" | "issue") {
+async function searchThreads(
+  { gh, owner, repo }: Ctx,
+  query: string,
+  page: number,
+  kind?: "pr" | "issue",
+) {
   const typed = /(?<!\S)(?:is|type):(pr|pull-request|issue)(?!\S)/gi;
-  const named = new Set([...query.matchAll(typed)].map((m) => (m[1].toLowerCase() === "issue" ? "issue" : "pr")));
+  const named = new Set(
+    [...query.matchAll(typed)].map((m) =>
+      m[1].toLowerCase() === "issue" ? "issue" : "pr",
+    ),
+  );
   const kinds = kind ? [kind] : named.size ? [...named] : ["pr", "issue"];
   const terms = query.replace(typed, " ").trim();
   // Parentheses keep the repository filter applied to both sides of an OR.
-  const filter = !query ? "is:open" : /\bOR\b/.test(terms) ? `(${terms})` : terms;
+  const filter = !query
+    ? "is:open"
+    : /\bOR\b/.test(terms)
+      ? `(${terms})`
+      : terms;
   // GitHub refuses to return pull requests and issues from one search made with a user token.
   const searches = await Promise.all(
     kinds.map((type) =>
@@ -261,13 +357,27 @@ async function searchThreads({ gh, owner, repo }: Ctx, query: string, page: numb
         updated: item.updated_at,
         snippet: cut(item.body, 500),
       })),
-    ...paging(page, searches.map((s) => s.data)),
+    ...paging(
+      page,
+      searches.map((s) => s.data),
+    ),
   };
 }
 
-async function searchCode({ gh, owner, repo }: Ctx, query: string, page: number) {
-  if (!query) throw new SearchError("Code search needs a `query` with at least one search term.");
-  const { data } = await gh.rest.search.code({ q: `${query} repo:${owner}/${repo}`, per_page: SEARCH_PAGE, page });
+async function searchCode(
+  { gh, owner, repo }: Ctx,
+  query: string,
+  page: number,
+) {
+  if (!query)
+    throw new SearchError(
+      "Code search needs a `query` with at least one search term.",
+    );
+  const { data } = await gh.rest.search.code({
+    q: `${query} repo:${owner}/${repo}`,
+    per_page: SEARCH_PAGE,
+    page,
+  });
   return {
     code: data.items.map((item) => ({ path: item.path, url: item.html_url })),
     ...paging(page, [data]),
@@ -278,37 +388,63 @@ async function searchCode({ gh, owner, repo }: Ctx, query: string, page: number)
 // whatever the GitHub App installation can read.
 export function resolveRepo(env: Env, input?: string) {
   const value = input?.trim();
-  if (!value) return { owner: env.GITHUB_ALLOWED_OWNER, repo: env.GITHUB_ALLOWED_REPO };
+  if (!value)
+    return { owner: env.GITHUB_ALLOWED_OWNER, repo: env.GITHUB_ALLOWED_REPO };
   const match = value.match(/^(?:([\w.-]+)\/)?([\w.-]+)$/);
-  if (!match) throw new Error(`Invalid repo "${value}". Use "repo" or "owner/repo".`);
+  if (!match)
+    throw new Error(`Invalid repo "${value}". Use "repo" or "owner/repo".`);
   return { owner: match[1] ?? env.GITHUB_ALLOWED_OWNER, repo: match[2] };
 }
 
 export function resolveSubject(env: Env, query: string, repoInput?: string) {
   const q = query.trim();
-  const link = q.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(issues|pull)\/(\d+)(?:[/?#].*)?$/i);
+  const link = q.match(
+    /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/(issues|pull)\/(\d+)(?:[/?#].*)?$/i,
+  );
   // A link to lines of a file stays whole: its ref and path are read from it later.
-  const blob = q.match(/^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/blob\/[^#\s]+#L\d/i);
+  const blob = q.match(
+    /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/blob\/[^#\s]+#L\d/i,
+  );
   const linked = link?.[1] ?? blob?.[1];
   const { owner, repo } = resolveRepo(env, repoInput?.trim() || linked);
   if (linked && linked.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) {
-    throw new Error("Invalid repo. The GitHub link and repo argument refer to different repositories.");
+    throw new Error(
+      "Invalid repo. The GitHub link and repo argument refer to different repositories.",
+    );
   }
   return {
     owner,
     repo,
-    subject: link ? `${link[2].toLowerCase() === "issues" ? "issue" : "PR"} ${link[3]}` : q,
+    subject: link
+      ? `${link[2].toLowerCase() === "issues" ? "issue" : "PR"} ${link[3]}`
+      : q,
   };
 }
 
 /** `githubId`: the signed-in user, whose linked Jira account (if any) adds the Jira side. */
-export async function gatherEvidence(env: Env, query: string, repoInput?: string, userToken?: string, githubId?: number) {
+export async function gatherEvidence(
+  env: Env,
+  query: string,
+  repoInput?: string,
+  userToken?: string,
+  githubId?: number,
+) {
   const { owner, repo, subject: q } = resolveSubject(env, query, repoInput);
-  const ctx = { gh: userToken === undefined ? client(env) : new Octokit({ auth: userToken }), owner, repo, userScoped: userToken !== undefined };
+  const ctx = {
+    gh:
+      userToken === undefined ? client(env) : new Octokit({ auth: userToken }),
+    owner,
+    repo,
+    userScoped: userToken !== undefined,
+  };
 
   const jiraSubject = githubId === undefined ? null : parseJiraQuery(q);
   if (jiraSubject) {
-    return jiraIssueEvidence(env, ctx.gh, githubId!, jiraSubject, { owner, repo, named: Boolean(repoInput?.trim()) });
+    return jiraIssueEvidence(env, ctx.gh, githubId!, jiraSubject, {
+      owner,
+      repo,
+      named: Boolean(repoInput?.trim()),
+    });
   }
 
   const evidence = await githubEvidence(env, ctx, q);
@@ -323,9 +459,11 @@ async function githubEvidence(env: Env, ctx: Ctx, q: string) {
   if (lines) return lineEvidence(env, ctx, lines);
 
   const issueNumber = q.match(/^issue\s*#?\s*(\d+)$/i);
-  if (issueNumber) return threadEvidence(env, ctx, Number(issueNumber[1]), "issue");
+  if (issueNumber)
+    return threadEvidence(env, ctx, Number(issueNumber[1]), "issue");
 
-  const prNumber = q.match(/^(?:pr\s*)?#?\s*(\d+)$/i) ?? q.match(/\/pull\/(\d+)/);
+  const prNumber =
+    q.match(/^(?:pr\s*)?#?\s*(\d+)$/i) ?? q.match(/\/pull\/(\d+)/);
   if (prNumber) return pullRequest(env, ctx, Number(prNumber[1]));
 
   if (/^[\w./-]+$/.test(q) && /[./]/.test(q)) {

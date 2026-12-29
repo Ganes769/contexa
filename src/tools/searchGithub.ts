@@ -2,7 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import { SearchError, searchGithub } from "../github";
 
-function failure(error: unknown) {
+export function failure(error: unknown) {
 	if (error instanceof SearchError) return error.message;
 	const { status, message = "" } = error as { status?: number; message?: string };
 	if (status === 401) return "GitHub access expired or was revoked. Reconnect Contexa to sign in with GitHub again.";
