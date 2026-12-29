@@ -22,15 +22,24 @@ async function repositories(gh: Octokit) {
     total: pages.reduce((sum, page) => sum + page.data.total_count, 0),
     manage_url: data.installations[0]?.html_url ?? null,
     items: pages
-      .flatMap((page) => page.data.repositories)
-      .map((repo) => ({
-        name: repo.full_name,
-        url: repo.html_url,
-        private: repo.private,
-        language: repo.language ?? null,
-        open: repo.open_issues_count,
-        pushed_at: repo.pushed_at ?? null,
-      }))
+      .flatMap((page, i) => {
+        // `pages` follows `data.installations`, so each repository keeps the account it came from.
+        const account = data.installations[i].account;
+        const org =
+          account && "type" in account && account.type === "Organization"
+            ? { id: account.id, name: account.login }
+            : null;
+        return page.data.repositories.map((repo) => ({
+          name: repo.full_name,
+          url: repo.html_url,
+          private: repo.private,
+          language: repo.language ?? null,
+          open: repo.open_issues_count,
+          pushed_at: repo.pushed_at ?? null,
+          source: org ? "org" : "personal",
+          org,
+        }));
+      })
       .sort((a, b) => (b.pushed_at ?? "").localeCompare(a.pushed_at ?? "")),
   };
 }

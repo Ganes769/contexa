@@ -91,6 +91,8 @@ Redeliveries and older updates do not overwrite newer snapshots. Deleting a comm
 1. GitHub → **Settings → Developer settings → GitHub Apps → New GitHub App**.
 2. For local web sign-in, set **Callback URL** to `http://localhost:8787/auth/github/callback`. Leave **Request user authorization (OAuth) during installation** unchecked. Enable the webhook [after deploying the Worker](#enable-github-deliveries).
 3. **Repository permissions**, all **Read-only**: Contents, Pull requests, Issues, Metadata. Everything else: **No access**.
+
+   To record organization installations, also set the **Organization permission** Members to **Read-only** and the **Setup URL** to `https://<your-site>/auth/github/installed`, then apply the D1 migrations.
 4. Install the App on the repositories it should read. The number at the end of the installation page URL is the installation ID.
 5. Generate a private key and convert it to PKCS#8, which Workers requires:
 
