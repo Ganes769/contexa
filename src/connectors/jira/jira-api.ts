@@ -199,4 +199,7 @@ export async function listJiraProjects(jira: JiraConnection, pages = 10) {
 	};
 }
 
+// Jira refuses a query with no filter.
+export const recentJql = "updated >= -3650d ORDER BY updated DESC";
+
 export const textJql = (text: string) => `text ~ "${text.replace(/["\\]/g, " ")}" ORDER BY updated DESC`;
